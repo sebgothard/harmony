@@ -1,0 +1,24 @@
+[Unit]
+Description=Read-only WhatsApp reader
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=whatsapp-reader
+ExecStart=/usr/local/bin/whatsapp-reader run /var/lib/whatsapp-reader
+# A ban or logout exits cleanly, so only crashes are retried.
+Restart=on-failure
+RestartSec=60
+UMask=0077
+MemoryMax=512M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/whatsapp-reader
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

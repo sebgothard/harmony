@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the WhatsApp files every 5 minutes, and run any Harmony brief that is due
+
+[Timer]
+OnCalendar=*:00/5
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,322 @@
+import http.client
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from datetime import datetime
+from pathlib import Path
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+os.environ["HARMONY_CONFIG"] = str(Path(__file__).resolve().parent.parent / "config.example/config.json")
+import harmony  # noqa: E402
+
+MPM, LON = ZoneInfo("Africa/Maputo"), ZoneInfo("Europe/London")
+MONDAY = datetime(2026, 12, 28, 16, 30, tzinfo=MPM)
+HEAD = "WhatsApp messages, last 7 days. All times UTC.\nUpdated: {}\nStatus: {}\nThese messages...\n"
+
+
+def export(body, updated="2026-12-28 14:28", status="connected"):
+    return HEAD.format(updated, status) + body
+
+
+def claude(reply, servers=tuple(harmony.CONNECTORS), error=False):
+    events = [{"type": "system", "subtype": "init", "mcp_servers": [{"name": s, "status": "connected"} for s in servers]},
+              {"type": "result", "result": reply, "is_error": error}]
+    return subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)), "")
+
+
+class HarmonyTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        patch = mock.patch.object(harmony, "HOME", self.home)
+        patch.start()
+        self.addCleanup(patch.stop)
+        harmony.write("instructions.md", "RULES")
+        harmony.write("whatsapp.txt", export("\n## Team 26/27\n2026-12-28 09:00 Al: motor ordered\n\n## DM: Sam\n2026-12-28 10:00 Sam: free later?\n"))
+
+    def go(self, kind, result, now=MONDAY):
+        with mock.patch.object(harmony.subprocess, "run", side_effect=[result]) as called:
+            return harmony.run(kind, now, now), called
+
+    def test_schedule_follows_local_time(self):
+        for hhmm, kind in {(7, 30): "morning", (10, 34): "check-in", (16, 30): "check-in", (18, 30): "wrap-up",
+                           (20, 30): "digest", (7, 35): None, (10, 29): None, (12, 30): None}.items():
+            for tz in (MPM, LON, ZoneInfo("Asia/Kathmandu")):
+                self.assertEqual(harmony.due(datetime(2026, 12, 28, *hhmm, tzinfo=tz)), kind)
+        self.assertIsNone(harmony.due(datetime(2026, 12, 27, 7, 30, tzinfo=LON)))  # Sunday
+        self.assertEqual(harmony.due(datetime(2026, 12, 27, 20, 30, tzinfo=LON)), "digest")
+        self.assertEqual(harmony.next_run(MONDAY), "wrap-up at Monday 18:30")
+        self.assertEqual(harmony.next_run(datetime(2027, 1, 1, 20, 30, tzinfo=LON)), "wrap-up at Saturday 18:30")
+
+    def test_run_saves_and_only_shows_new_messages_next_time(self):
+        brief, called = self.go("check-in", claude("<brief>\nMeeting at 18:00\n</brief>\n<memory>\nMeeting is Mondays\n</memory>"))
+        self.assertEqual(brief, "Meeting at 18:00")
+        prompt = called.call_args.kwargs["input"]
+        self.assertIn("Mon 2026-12-28 11:00 Al: motor ordered", prompt)  # shown in local time
+        self.assertIn("01-Team-26-27.txt: Team 26/27 (1 messages)", prompt)
+        self.assertIn("motor ordered", (self.home / "chats/01-Team-26-27.txt").read_text(encoding="utf-8"))
+        self.assertEqual(harmony.read("memory.md"), "Meeting is Mondays\n")
+        # A message that arrives late, with an old time, still counts as new.
+        harmony.write("whatsapp.txt", export("\n## Team 26/27\n2026-12-27 08:00 Bo: late one\n2026-12-28 09:00 Al: motor ordered\n"))
+        prompt = harmony.build_prompt("check-in", MONDAY, "x", MONDAY)[0]
+        self.assertIn("late one", prompt)
+        self.assertNotIn("motor ordered", prompt)
+        self.assertIn("Meeting is Mondays", prompt)
+
+    def test_details_come_from_the_config(self):
+        harmony.write("about-me.md", "Likes trains.\n")
+        for file in ("instructions.md", "chat-instructions.md", "priorities.md"):
+            harmony.write(file, (Path(harmony.__file__).parent / file).read_text(encoding="utf-8"))
+            text = harmony.template(file)
+            for part in ("Alex", "Likes trains."):
+                self.assertIn(part, text)
+            self.assertNotRegex(text, r"\{(name|sheet|about)\}")
+        self.assertIn("YOUR_SPREADSHEET_ID", harmony.template("instructions.md"))
+        self.assertEqual(harmony.repo_list(harmony.GITHUB["work"]), "orgs/example-org/repos?sort=pushed&per_page=100")
+        self.assertEqual(harmony.repo_list(harmony.GITHUB["personal"]), "user/repos?affiliation=owner&sort=pushed&per_page=100")
+
+    def test_chat_files_refresh_between_briefs(self):
+        with mock.patch.object(harmony, "due", return_value=None), mock.patch.object(harmony, "priorities_due", return_value=False):
+            harmony.main([])
+        self.assertIn("01-Team-26-27.txt: Team 26/27 (1 messages)", harmony.read("chats/whatsapp-index.md"))
+        self.assertEqual(harmony.read("whatsapp-seen.txt"), "")  # still new for the next brief
+        harmony.write("whatsapp.txt", "")
+        with mock.patch.object(harmony, "due", return_value=None), mock.patch.object(harmony, "priorities_due", return_value=False):
+            harmony.main([])
+        self.assertIn("Updated: never\nProblem: WhatsApp reader: missing", harmony.read("chats/whatsapp-index.md"))
+
+    def test_starts_early_and_pings_on_time(self):
+        def go(start, finish):
+            """Run the timer at `start`, with the brief ready at `finish`. Returns what happened, in order."""
+            events = []
+            with mock.patch.object(harmony, "datetime", wraps=datetime) as clock, \
+                    mock.patch.object(harmony, "run", side_effect=lambda *a: events.append(a) or "x"), \
+                    mock.patch.object(harmony, "deliver", side_effect=lambda b: events.append("chat") or True), \
+                    mock.patch.object(harmony, "ping", side_effect=lambda *a: events.append("ping") or True), \
+                    mock.patch.object(harmony.time, "sleep", side_effect=events.append):
+                clock.now.side_effect = [start, finish]
+                harmony.main([])
+            return events
+        harmony.write("timezone.txt", "Africa/Maputo")
+        start = MONDAY.replace(minute=25, second=1)
+        self.assertEqual(go(start, MONDAY.replace(minute=27)), [("check-in", start, MONDAY), "chat", 180, "ping"])
+        self.assertEqual(go(start, MONDAY.replace(minute=33))[2], 0)  # late: send at once
+        self.assertEqual(go(MONDAY, None), [])  # the tick at the scheduled time doesn't start a second one
+        prompt = harmony.build_prompt("check-in", start, "x", MONDAY)[0]
+        self.assertIn("gets this at 16:30", prompt)
+        self.assertIn("Next run: wrap-up at Monday 18:30", prompt)
+
+    def test_quiet_only_when_allowed_and_healthy(self):
+        nothing = claude("<brief>NOTHING</brief><memory>m</memory>")
+        self.assertIsNone(self.go("check-in", nothing)[0])
+        self.assertFalse((self.home / "briefs").exists())
+        self.assertEqual(self.go("digest", nothing)[0], "Nothing needs you.")
+        no_calendar = claude("<brief>NOTHING</brief><memory>m</memory>", servers=["claude.ai Gmail"])
+        self.assertIn("Heads up: work Gmail didn't load; Google Calendar didn't load; Slack didn't load; Google Sheets didn't load.", self.go("check-in", no_calendar)[0])
+        for bad in (export("", status="STOPPED, needs attention: logged out"), export("", updated="2026-12-28 09:00"), ""):
+            harmony.write("whatsapp.txt", bad)
+            self.assertIn("Heads up: WhatsApp", self.go("check-in", nothing)[0])
+
+    def test_failure_is_reported_and_nothing_is_lost(self):
+        harmony.write("memory.md", "keep me\n")
+        for bad in (claude("limit reached", error=True), claude("no tags"), subprocess.CompletedProcess([], 1, "", "not logged in"),
+                    subprocess.TimeoutExpired("claude", 600)):
+            self.assertIn("check-in run failed", self.go("check-in", bad)[0])
+        self.assertEqual(harmony.read("memory.md"), "keep me\n")
+        self.assertEqual(harmony.read("whatsapp-seen.txt") + harmony.read("last-run.txt"), "")
+
+    def test_busy_chat_is_shortened(self):
+        lines = "".join(f"2026-12-28 09:{i:02} Al: message {i}\n" for i in range(50))
+        harmony.write("whatsapp.txt", export("\n## Flat\n" + lines))
+        prompt = harmony.build_prompt("check-in", MONDAY, "", MONDAY)[0]
+        self.assertIn("(10 earlier new messages are in 01-Flat.txt)", prompt)
+        self.assertNotIn("message 9\n", prompt)
+        self.assertIn("message 49", prompt)
+
+    def test_only_safe_tools_are_allowed(self):
+        self.assertEqual({t.split("__")[-1] for t in harmony.ALLOWED},
+                         {"search_threads", "get_thread", "create_draft", "list_calendars", "list_events", "slack_list_user_channels",
+                          "slack_read_channel", "slack_read_thread", "slack_search_public_and_private", "slack_read_user_profile"})
+        self.assertFalse(set(harmony.ALLOWED) & set(harmony.DENIED))
+        _, called = self.go("digest", claude("<brief>x</brief><memory>m</memory>"))
+        args = called.call_args.args[0]
+        self.assertEqual(args[args.index("--tools") + 1], "Read")
+        denied = args[args.index("--disallowedTools") + 1].split(",")
+        for gmail in ("mcp__claude_ai_Gmail__", "mcp__claude_ai_Gmail_1a2b3c4d__"):
+            for tool in ("send_message", "reply", "forward", "trash_message", "trash_thread"):
+                self.assertIn(gmail + tool, denied)
+
+    def fake_github(self, pushes, compare=None):
+        repo = {"full_name": "Team/DCDC", "default_branch": "main", "pushed_at": "2026-12-28T13:00:00Z", "private": False}
+        old = repo | {"full_name": "Team/Old", "pushed_at": "2026-01-01T00:00:00Z"}
+        diff = {"html_url": "LINK", "total_commits": 1, "commits": [{"commit": {"author": {"name": "Al"}, "message": "Fix\nfuse"}}],
+                "files": [{"status": "modified", "filename": "a.kicad_pcb", "additions": 2, "deletions": 1}]}
+        def get(path, token):
+            self.assertNotIn("Old", path)
+            if path.startswith("orgs/"):
+                return [repo, old]
+            if path.startswith("user/"):
+                return [repo | {"full_name": "alex-example/Wiki"}]
+            if "/activity" in path:
+                return pushes
+            self.compared = path
+            if isinstance(compare, Exception):
+                raise compare
+            return diff
+        harmony.write("github-token.txt", "TOKEN")
+        patch = mock.patch.object(harmony, "github_get", side_effect=get)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def push(self, at, who="al", before="b" * 40, after="c" * 40):
+        return {"ref": "refs/heads/dev", "timestamp": at, "activity_type": "push", "actor": {"login": who}, "before": before, "after": after}
+
+    def test_github_reports_new_pushes_by_others_once(self):
+        self.fake_github([self.push("2026-12-28T13:00:00Z"), self.push("2026-12-24T13:00:00Z", "bo"), self.push("2026-12-28T13:00:00Z", "alex-example")])
+        new, problem = harmony.github(MONDAY)
+        self.assertIsNone(problem)
+        self.assertIn("Team/DCDC, branch dev: push by al, Mon 2026-12-28 15:00", new)
+        self.assertIn("LINK\n- commit by Al: Fix fuse\n- modified a.kicad_pcb (+2 -1)", new)
+        self.assertNotIn("by bo", new)
+        week = harmony.read("chats/github.md")
+        self.assertIn("by bo", week)
+        self.assertNotIn("alex-example", week)
+        self.assertNotIn("TOKEN", week + new)
+        self.go("check-in", claude("<brief>x</brief><memory>m</memory>"))
+        self.assertEqual(harmony.github(MONDAY)[0], "None.")
+
+    def test_github_branches_and_failures(self):
+        self.fake_github([self.push("2026-12-28T13:00:00Z", before="0" * 40)])
+        harmony.github(MONDAY)
+        self.assertIn("compare/main...ccc", self.compared)
+        self.fake_github([self.push("2026-12-28T13:00:00Z", after="0" * 40)])
+        self.assertNotIn("LINK", harmony.github(MONDAY)[0])
+        self.fake_github([self.push("2026-12-28T13:00:00Z")], urllib.error.HTTPError("", 404, "gone", {}, None))
+        self.assertIn("no longer available", harmony.github(MONDAY)[0])
+        self.fake_github([self.push("2026-12-28T13:00:00Z")], urllib.error.HTTPError("", 401, "expired", {}, None))
+        brief, _ = self.go("check-in", claude("<brief>NOTHING</brief><memory>m</memory>"))
+        self.assertIn("GitHub (work) couldn't be read (HTTP Error 401", brief)
+        self.assertEqual(harmony.read("github-seen.txt"), "")  # so the next run covers these pushes
+
+    def test_personal_repos_include_own_pushes(self):
+        self.fake_github([self.push("2026-12-28T13:00:00Z", "alex-example")])
+        self.assertEqual(harmony.github(MONDAY)[0], "None.")
+        harmony.write("github-token-personal.txt", "TOKEN2")
+        new, _ = harmony.github(MONDAY)
+        self.assertIn("alex-example/Wiki, branch dev: push by alex-example", new)
+        self.assertNotIn("Team/", new)
+
+    def test_token_is_checked_before_saving(self):
+        self.fake_github([self.push("2026-12-28T13:00:00Z")])
+        (self.home / "github-token.txt").unlink()
+        with mock.patch.object(harmony.getpass, "getpass", return_value="NEW"):
+            with self.assertRaises(SystemExit):  # sees public repos only
+                harmony.main(["github", "work"])
+            self.assertEqual(harmony.read("github-token.txt"), "")
+            private = {"full_name": "Team/X", "private": True}
+            with mock.patch.object(harmony, "github_get", side_effect=[[private], [self.push("x")], {}]):
+                harmony.main(["github", "work"])
+        self.assertEqual(harmony.read("github-token.txt"), "NEW\n")
+
+    def test_github_retries_a_cut_off_reply(self):
+        cut = http.client.IncompleteRead(b"")
+        with mock.patch.object(harmony.time, "sleep"), mock.patch.object(harmony.urllib.request, "urlopen") as opened:
+            opened.side_effect = [cut, io.BytesIO(b"[1]")]
+            self.assertEqual(harmony.github_get("x", "t"), [1])
+            harmony.write("github-token.txt", "TOKEN")
+            opened.side_effect = [cut] * 3
+            self.assertIn("GitHub (work) couldn't be read", harmony.github(MONDAY)[1])
+
+    def test_chat_has_the_same_limits_and_never_asks(self):
+        (self.home / "chats").mkdir()
+        with mock.patch.object(harmony.os, "chdir"), mock.patch.object(harmony.os, "execvpe") as started:
+            harmony.chat()
+        args = started.call_args.args[1]
+        self.assertEqual(args[args.index("--permission-mode") + 1], "dontAsk")
+        denied = args[args.index("--disallowedTools") + 1].split(",")
+        self.assertLessEqual(set(harmony.DENIED), set(denied))
+        self.assertIn(harmony.SHEETS + "update_spreadsheet", denied)
+        self.assertIn("guard || exit 2", args[args.index("--settings") + 1])
+        self.assertIn("mcp__claude_ai_Slack__slack_send_message", harmony.DENIED)
+
+    def test_guard_keeps_to_the_harmony_sheet(self):
+        def blocked(tool, place="", values=None, sheet=harmony.SHEET):
+            return harmony.guard({"tool_name": harmony.SHEETS + tool, "tool_input": {"spreadsheetId": sheet, "range": place, "values": values}})
+        full = [["a", "b", "c", "d"]] * 8
+        for call in (("get_values", "Tasks!A2:C"), ("append_values", "Tasks!A:D", [["Uni", "x", "", "2026-12-27"]]),
+                     ("update_values", "Tasks!C12", [["yes"]]), ("update_values", "Priorities!A1:D8", full)):
+            self.assertIsNone(blocked(*call), call)
+            self.assertTrue(blocked(*call, sheet="another"), call)
+        for call in (("update_values", "Tasks!C1", [["yes"]]), ("update_values", "Tasks!B2", [["yes"]]), ("update_values", "Tasks!C2", [["=A1"]]),
+                     ("update_values", "Tasks!C2:C9", [["yes"]]), ("update_values", "Priorities!A1:D8", full[1:]),
+                     ("update_values", "Priorities!A1:D8", [["=IMPORTDATA(1)", "", "", ""]] * 8), ("append_values", "Tasks!A:D", [["x"]]),
+                     ("append_values", "Priorities!A1:D8", full), ("update_values", "Priorities!A1:D8", "x"), ("update_formulas", "Tasks!C2", [["yes"]])):
+            self.assertTrue(blocked(*call), call)
+
+    def test_guard_blocks_when_it_cannot_decide(self):
+        for text, code in (("not json", 1), ('{"tool_name": "x", "tool_input": {}}', 2)):
+            done = subprocess.run([sys.executable, harmony.__file__, "guard"], input=text, capture_output=True, text=True)
+            self.assertEqual(done.returncode, code)  # "|| exit 2" in the hook turns the 1 into a block
+
+    def test_priorities_run_every_20_minutes_in_the_day_and_leave_briefs_alone(self):
+        times = [MONDAY.replace(hour=h, minute=m) for h in range(24) for m in range(0, 60, 5)]
+        on = [f"{t:%H:%M}" for t in times if harmony.priorities_due(t)]
+        self.assertEqual((len(on), on[:3], on[-1]), (46, ["07:00", "07:20", "07:40"], "22:00"))
+        self.assertFalse([t for t in times if harmony.priorities_due(t) and harmony.due(t)])
+        harmony.write("timezone.txt", "Africa/Maputo")
+        harmony.write("memory.md", "KEEP")
+        harmony.write("priorities.md", "PICK")
+        with mock.patch.object(harmony, "datetime", wraps=datetime) as clock, \
+                mock.patch.object(harmony.subprocess, "run", side_effect=[claude("DONE")]) as called:
+            clock.now.return_value = MONDAY.replace(minute=35)
+            harmony.main([])
+        args, prompt = called.call_args.args[0], called.call_args.kwargs["input"]
+        self.assertEqual(args[args.index("--model") + 1], "haiku")
+        self.assertNotIn("create_draft", args[args.index("--allowedTools") + 1])
+        for part in ("PICK", "KEEP", "motor ordered", "Updated: 2026-12-28T14:35:00Z", harmony.SHEET):
+            self.assertIn(part, prompt)
+        self.assertEqual((harmony.read("memory.md"), harmony.read("last-run.txt"), harmony.read("whatsapp-seen.txt")), ("KEEP", "", ""))
+        with mock.patch.object(harmony.subprocess, "run", side_effect=[claude("FAILED")]), self.assertRaises(RuntimeError):
+            harmony.priorities(MONDAY)
+
+    def test_delivery_never_types_the_brief(self):
+        ok, down = subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 1)
+        with mock.patch.object(harmony.time, "sleep"), mock.patch.object(harmony.subprocess, "run", return_value=ok) as typed:
+            self.assertTrue(harmony.deliver("SECRET"))
+        self.assertNotIn("SECRET", str(typed.call_args_list))
+        self.assertEqual(typed.call_args.args[0][-1], "Enter")
+        self.assertEqual(harmony.read("chats/latest-brief.md"), "SECRET\n")
+        with mock.patch.object(harmony.subprocess, "run", return_value=down):
+            self.assertFalse(harmony.deliver("x"))
+
+    def test_ping_never_contains_the_brief(self):
+        harmony.write("ntfy-topic.txt", "topic")
+        with mock.patch.object(harmony, "run", return_value="SECRET"), mock.patch.object(harmony, "deliver", return_value=True), \
+                mock.patch.object(harmony.http.client, "HTTPSConnection") as server, mock.patch.object(harmony.time, "sleep"), \
+                mock.patch.object(harmony.sys, "stderr"):
+            server.return_value.getresponse.return_value.status = 200
+            harmony.main(["digest"])
+            body = json.loads(server.return_value.request.call_args.args[2])
+            self.assertEqual((body["topic"], body["title"]), ("topic", "Harmony: digest"))
+            self.assertNotIn("SECRET", str(body))
+            server.return_value.getresponse.return_value.status = 429
+            with self.assertRaises(SystemExit):  # shows as a failed run in the system log
+                harmony.main(["digest"])
+
+    def test_timezone_command_rejects_typos(self):
+        harmony.main(["tz", "Africa/Maputo"])
+        self.assertEqual(harmony.read("timezone.txt"), "Africa/Maputo\n")
+        with self.assertRaises(Exception):
+            harmony.main(["tz", "Africa/Maputoo"])
+        self.assertEqual(harmony.read("timezone.txt"), "Africa/Maputo\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

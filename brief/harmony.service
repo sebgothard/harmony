@@ -1,0 +1,17 @@
+[Unit]
+Description=Harmony brief
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=harmony
+# Runs as root only to hand Harmony a copy of the WhatsApp export. Harmony can't open the reader's own folder.
+ExecStartPre=-+/usr/bin/install -o harmony -g harmony -m 600 /var/lib/whatsapp-reader/export/whatsapp.txt /home/harmony/whatsapp.txt
+ExecStart=/usr/bin/python3 /home/harmony/harmony.py
+TimeoutStartSec=15min
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/harmony

@@ -1,0 +1,18 @@
+{
+  "name": "Alex",
+  "timezone": "Europe/London",
+  "connectors": {
+    "claude.ai Gmail": "personal Gmail",
+    "claude.ai Gmail 1a2b3c4d": "work Gmail",
+    "claude.ai Google Calendar": "Google Calendar",
+    "claude.ai Slack": "Slack",
+    "claude.ai Google Sheets": "Google Sheets"
+  },
+  "unused_connectors": ["claude.ai Google Calendar 5e6f7a8b"],
+  "sheet": "YOUR_SPREADSHEET_ID",
+  "github_user": "alex-example",
+  "github": {
+    "work": {"token_file": "github-token.txt", "repos": "orgs/example-org/repos", "own_pushes": false},
+    "personal": {"token_file": "github-token-personal.txt", "repos": "user/repos?affiliation=owner", "own_pushes": true}
+  }
+}

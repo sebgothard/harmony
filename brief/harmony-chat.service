@@ -1,0 +1,21 @@
+[Unit]
+Description=Harmony phone chat (Claude Remote Control)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=forking
+User=harmony
+Environment=LANG=C.UTF-8
+# Claude needs a terminal to stay open in, and tmux provides one.
+ExecStart=/usr/bin/tmux -S /home/harmony/chat.sock new-session -d -s harmony -x 200 -y 50 "python3 /home/harmony/harmony.py chat"
+Restart=always
+RestartSec=60
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/harmony
+
+[Install]
+WantedBy=multi-user.target

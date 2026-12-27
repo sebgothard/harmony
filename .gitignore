@@ -1,0 +1,22 @@
+# Private details for this person and machine. config.example/ shows what goes in here.
+/config/
+# Generated, with details from the config filled in
+/build/
+# Uses helpers from Anthropic's widget skill, whose licence doesn't allow sharing them
+/widgets/
+# Built from source
+/whatsapp-reader/deploy/whatsapp-reader
+/whatsapp-reader/deploy/whatsapp-reader.sha256
+# Secrets and personal data that Harmony keeps on the server, in case a copy ends up here
+github-token*
+ntfy-topic.txt
+timezone.txt
+memory*.md
+whatsapp*.txt
+last-run.txt
+github-seen.txt
+chats/
+chats.txt
+briefs/
+*.db
+__pycache__/
