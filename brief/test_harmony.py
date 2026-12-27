@@ -306,6 +306,7 @@ class HarmonyTest(unittest.TestCase):
             body = json.loads(server.return_value.request.call_args.args[2])
             self.assertEqual((body["topic"], body["title"]), ("topic", "Harmony: digest"))
             self.assertNotIn("SECRET", str(body))
+            self.assertTrue(body["icon"].endswith("/logo.png"))
             server.return_value.getresponse.return_value.status = 429
             with self.assertRaises(SystemExit):  # shows as a failed run in the system log
                 harmony.main(["digest"])

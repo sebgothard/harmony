@@ -33,6 +33,7 @@ if not CONFIG_FILE.exists():
     sys.exit(f"{CONFIG_FILE} is missing. Copy config.example/config.json and fill it in.")
 CONFIG = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
 NAME = CONFIG["name"]
+ICON = "https://raw.githubusercontent.com/sebgothard/harmony/main/logo.png"  # shown on notifications; has to be a public address
 MODEL = "sonnet"
 LIGHT_MODEL = "haiku"  # for the priorities, which run about 45 times a day
 WEEKDAYS, DAILY = range(5), range(7)
@@ -442,7 +443,8 @@ def ping(title, message):
         return False
     # Priority 4 so that Android doesn't hold it back while the phone is asleep.
     # ntfy.sh is another company's server, so never put anything from a brief in here.
-    body = json.dumps({"topic": topic, "title": title, "message": message, "priority": 4, "click": "https://claude.ai/code"}).encode()
+    body = json.dumps({"topic": topic, "title": title, "message": message, "priority": 4, "click": "https://claude.ai/code",
+                       "icon": ICON}).encode()
     for attempt in range(3):
         # The IPv4 source address rules out IPv6, where ntfy counts neighbouring servers' messages against our daily limit.
         server = http.client.HTTPSConnection("ntfy.sh", timeout=20, source_address=("0.0.0.0", 0))
