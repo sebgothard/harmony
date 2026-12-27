@@ -1,6 +1,6 @@
 # Harmony
 
-A personal assistant that runs [Claude Code](https://claude.com/claude-code) on a schedule on a small Linux server. It reads your email, calendars, Slack, WhatsApp and GitHub, and writes short briefs at set times. It can save email drafts but never sends anything.
+A personal assistant that runs [Claude Code](https://claude.com/claude-code) on a schedule on a small Linux server. It reads your email, calendars, Slack, WhatsApp, GitHub and, if you want, Discord notifications, and writes short briefs at set times. It can save email drafts but never sends anything.
 
 - **Briefs:** a morning brief, check-ins through the day, an evening wrap-up and an end of day digest. The times are in `SLOTS` in `brief/harmony.py`.
 - **Phone chat:** briefs appear in a Claude Remote Control chat, where you can ask about them.
@@ -13,6 +13,7 @@ A personal assistant that runs [Claude Code](https://claude.com/claude-code) on 
 |---|---|
 | `brief/` | The scheduler, the instructions Claude gets, and the systemd units |
 | `whatsapp-reader/` | Saves your DMs and chosen WhatsApp groups to a text file. It never sends messages or marks them read. |
+| `discord-reader/` | Optional. Runs the Discord app on a virtual screen and saves the notifications it shows. |
 | `todo-skill/` | A Claude skill, so any Claude chat can add to the to-do list |
 | `config.example/` | An example of the private config |
 
@@ -55,6 +56,16 @@ Copy `deploy/` to the server and run `install.sh`. Then run these as the `whatsa
 2. Put the groups you want in `chats.txt` in that folder, one `<group id> <name>` per line. DMs are always included.
 3. `sudo systemctl enable --now whatsapp-reader`
 
+### Discord reader (optional)
+
+This runs the official Discord app on a virtual screen, and saves the notifications that it shows for 7 days. It doesn't use Discord's API or your login token, but it is still an unattended login that collects messages, so **use it at your own risk**. Your logged-in Discord account stays on the server, and you look online or idle all day.
+
+1. Copy `discord-reader/` to the server and run `install.sh`.
+2. Run `login.sh` and follow what it says. It opens a temporary screen that you reach through an SSH tunnel.
+3. In Discord's notification settings, set the push notification inactive timeout to 1 minute, so your phone still gets notified. Choose "All Messages" for the servers or channels you want in full.
+
+Harmony includes Discord from the next run. If nothing arrives for 3 days, the brief says that it may be logged out.
+
 ## Safety
 
 Messages and emails are written by other people, and could try to give Claude instructions. So each run gets a short list of allowed tools, everything else is refused, and a hook limits Google Sheets to one sheet and the expected cells. Harmony runs as its own user with no admin rights.
@@ -65,5 +76,6 @@ This lowers the risk but can't remove it. Read the code before you connect your 
 
 ```bash
 cd brief && python -m unittest
+cd discord-reader && python -m unittest
 cd whatsapp-reader && go test ./...
 ```

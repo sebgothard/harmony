@@ -20,3 +20,5 @@ chats.txt
 briefs/
 *.db
 __pycache__/
+discord*.txt
+messages.json

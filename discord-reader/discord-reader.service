@@ -1,0 +1,24 @@
+[Unit]
+Description=Discord notification reader
+Wants=network-online.target
+After=network-online.target
+Conflicts=discord-login.service
+
+[Service]
+User=discord-reader
+WorkingDirectory=/home/discord-reader
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" /usr/bin/dbus-run-session -- /opt/discord-reader/session.sh
+Restart=always
+RestartSec=60
+UMask=0077
+MemoryMax=3G
+RuntimeDirectory=discord-reader
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/discord-reader
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/discord-reader
+# NoNewPrivileges is left out because it could stop Discord from starting its own sandbox.
+
+[Install]
+WantedBy=multi-user.target

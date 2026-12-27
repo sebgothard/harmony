@@ -296,6 +296,19 @@ class HarmonyTest(unittest.TestCase):
         with mock.patch.object(harmony.subprocess, "run", return_value=down):
             self.assertFalse(harmony.deliver("x"))
 
+    def test_discord_joins_once_it_is_set_up(self):
+        self.assertNotIn("# Discord", harmony.build_prompt("check-in", MONDAY, "x", MONDAY)[0])
+        harmony.write("discord.txt", export("\n## #cad\n2026-12-28 09:00 Bo: wing is done\n", status="nothing received for 3 days"))
+        brief, called = self.go("check-in", claude("<brief>x</brief><memory>m</memory>"))
+        prompt = called.call_args.kwargs["input"]
+        for part in ("# WhatsApp messages since the last run", "motor ordered", "# Discord messages since the last run",
+                     "Bo: wing is done", "- discord-01-cad.txt: #cad (1 messages)"):
+            self.assertIn(part, prompt)
+        self.assertIn("Discord reader: nothing received", brief)
+        self.assertTrue((self.home / "chats/01-Team-26-27.txt").exists() and (self.home / "chats/discord-01-cad.txt").exists())
+        again = harmony.build_prompt("check-in", MONDAY, "x", MONDAY)[0]
+        self.assertNotIn("Bo: wing is done", again)
+
     def test_link_opens_the_running_chat(self):
         self.assertEqual(harmony.chat_link(), "https://claude.ai/code")
         folder = self.home / ".claude/sessions"
