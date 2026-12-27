@@ -246,6 +246,28 @@ class HarmonyTest(unittest.TestCase):
         self.assertIn("guard chat || exit 2", args[args.index("--settings") + 1])
         self.assertIn("mcp__claude_ai_Slack__slack_send_message", harmony.DENIED)
 
+    def test_running_chat_is_told_about_new_instructions(self):
+        harmony.write("chat-instructions.md", "Rules. {about}")
+        harmony.write("about-me.md", "Likes trains.")
+        with mock.patch.object(harmony.os, "chdir"), mock.patch.object(harmony.os, "execvpe") as started:
+            harmony.chat()
+        args = started.call_args.args[1]
+        command = json.loads(args[args.index("--settings") + 1])["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        self.assertTrue(command.endswith(" || true"))
+        start = command.split()[3]
+        self.assertIsNone(harmony.news(start))
+        harmony.write("about-me.md", "Likes boats.")
+        told = harmony.news(start)
+        self.assertIn("read new-instructions.md", told)
+        self.assertEqual(harmony.read("chats/new-instructions.md"), "Rules. Likes boats.")
+        self.assertEqual(harmony.news(start), told)  # the same time, so Claude doesn't read it again
+        harmony.write("about-me.md", "Likes trains.")
+        self.assertIsNotNone(harmony.news(start))  # changed back: the chat has to hear that too
+        self.assertEqual(harmony.read("chats/new-instructions.md"), "Rules. Likes trains.")
+        with mock.patch.object(harmony.os, "chdir"), mock.patch.object(harmony.os, "execvpe"):
+            harmony.chat()
+        self.assertIsNone(harmony.news(start))
+
     def test_guard_keeps_to_the_harmony_sheet(self):
         def blocked(tool, place="", values=None, sheet=harmony.SHEET):
             return harmony.guard({"tool_name": harmony.SHEETS + tool, "tool_input": {"spreadsheetId": sheet, "range": place, "values": values}})

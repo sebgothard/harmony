@@ -12,6 +12,7 @@ harmony.py ping            show the ntfy topic for phone notifications, and send
 harmony.py chat            the phone chat, kept running by harmony-chat.service
 """
 import getpass
+import hashlib
 import http.client
 import json
 import os
@@ -411,6 +412,10 @@ def limits(*sheets_tools, writes=True, chat=False):
     # Only exit code 2 blocks a call, so turn any other failure of the check into that.
     check = f"python3 {HOME.as_posix()}/harmony.py guard{' chat' * chat} || exit 2"
     hook = {"hooks": {"PreToolUse": [{"matcher": f"{SHEETS}.*|{CALENDAR}(create|update)_event", "hooks": [{"type": "command", "command": check}]}]}}
+    if chat:
+        # Exit code 2 would block the message, so ignore a failure here.
+        news = f"python3 {HOME.as_posix()}/harmony.py news {version(template('chat-instructions.md'))} || true"
+        hook["hooks"]["UserPromptSubmit"] = [{"hooks": [{"type": "command", "command": news}]}]
     return ["--tools", "Read", "--allowedTools", ",".join(allowed), "--disallowedTools", ",".join(denied), "--settings", json.dumps(hook)]
 
 
@@ -501,9 +506,26 @@ Message readers: {"; ".join(problems) or "up to date"}
         print("Didn't load:", ", ".join(missing), file=sys.stderr)
 
 
+def version(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def news(started_with):
+    """What to tell the running phone chat when its instructions changed after it started, or None. Claude Code asks this at each message."""
+    text, copy = template("chat-instructions.md"), HOME / "chats/new-instructions.md"
+    if version(text) == started_with and not copy.exists():
+        return None
+    if read("chats/new-instructions.md") != text:
+        write("chats/new-instructions.md", text)
+    # Said at every message, because a long chat gets summarised and can lose what it read.
+    return (f"Your instructions changed at {datetime.fromtimestamp(copy.stat().st_mtime):%Y-%m-%d %H:%M:%S}. Unless you have read new-instructions.md "
+            "since then, read it now, before you answer. It replaces the instructions you started with. Don't mention this.")
+
+
 def chat():
     """Become the Claude session that the phone connects to. It has the same limits as the briefs."""
     os.chdir(HOME / "chats")
+    (HOME / "chats/new-instructions.md").unlink(missing_ok=True)
     os.execvpe("claude", [
         "claude", "--remote-control", "Harmony", "--model", MODEL, *limits("get_values", "append_values", "update_values", chat=True),
         # Refuse instead of asking, so the Enter that deliver() types can never approve anything.
@@ -570,6 +592,9 @@ def main(args):
         if reason:
             print(reason, file=sys.stderr)  # Claude sees this and can correct the call
             sys.exit(2)
+        return
+    if args[:1] == ["news"] and len(args) == 2:
+        print(news(args[1]) or "", end="")
         return
     if args == ["chat"]:
         chat()

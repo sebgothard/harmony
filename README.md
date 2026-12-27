@@ -23,7 +23,7 @@ A personal assistant that runs [Claude Code](https://claude.com/claude-code) on 
 Nothing personal is in this repo. Your details go in `config/`, which git ignores:
 
 - `config.json`: your name, timezone, connector names, the calendars it may write to, sheet ID and GitHub sources
-- `about-me.md`: your accounts and what matters to you, in plain words. It is added to Claude's instructions.
+- `about-me.md`: your accounts and what matters to you, in plain words. It is added to Claude's instructions. The phone chat picks up changes at your next message, without a restart.
 
 The server keeps its own copy, so send it only when it changes. Tokens, the ntfy topic, messages, memory and briefs stay on the server.
 
