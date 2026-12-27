@@ -436,6 +436,21 @@ def deliver(brief):
     return True
 
 
+def chat_link():
+    """The address of the running phone chat. It changes each time the chat restarts."""
+    # Claude Code keeps this file for itself, so an update could change it. Then the link is the list of chats.
+    try:
+        files = sorted((HOME / ".claude/sessions").glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+        for file in files:
+            session = json.loads(file.read_text(encoding="utf-8"))
+            chat_id = str(session.get("bridgeSessionId"))
+            if session.get("cwd") == str(HOME / "chats") and re.fullmatch(r"session_\w+", chat_id):
+                return "https://claude.ai/code/" + chat_id
+    except (OSError, ValueError, AttributeError) as error:
+        print(f"The phone chat's link couldn't be read ({error})", file=sys.stderr)
+    return "https://claude.ai/code"
+
+
 def ping(title, message):
     """Send a phone notification through ntfy.sh. Returns whether it was sent."""
     topic = read("ntfy-topic.txt").strip()
@@ -443,7 +458,7 @@ def ping(title, message):
         return False
     # Priority 4 so that Android doesn't hold it back while the phone is asleep.
     # ntfy.sh is another company's server, so never put anything from a brief in here.
-    body = json.dumps({"topic": topic, "title": title, "message": message, "priority": 4, "click": "https://claude.ai/code",
+    body = json.dumps({"topic": topic, "title": title, "message": message, "priority": 4, "click": chat_link(),
                        "icon": ICON}).encode()
     for attempt in range(3):
         # The IPv4 source address rules out IPv6, where ntfy counts neighbouring servers' messages against our daily limit.

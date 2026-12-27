@@ -296,6 +296,23 @@ class HarmonyTest(unittest.TestCase):
         with mock.patch.object(harmony.subprocess, "run", return_value=down):
             self.assertFalse(harmony.deliver("x"))
 
+    def test_link_opens_the_running_chat(self):
+        self.assertEqual(harmony.chat_link(), "https://claude.ai/code")
+        folder = self.home / ".claude/sessions"
+        folder.mkdir(parents=True)
+        chats = str(self.home / "chats")
+        for age, name, session in ((3, "old", {"cwd": chats, "bridgeSessionId": "session_old"}),
+                                   (2, "now", {"cwd": chats, "bridgeSessionId": "session_now"}),
+                                   (1, "other", {"cwd": "/elsewhere", "bridgeSessionId": "session_other"}),
+                                   (0, "brief", {"cwd": chats})):
+            file = folder / f"{name}.json"
+            file.write_text(json.dumps(session), encoding="utf-8")
+            os.utime(file, (1000 - age, 1000 - age))
+        self.assertEqual(harmony.chat_link(), "https://claude.ai/code/session_now")
+        (folder / "bad.json").write_text("{", encoding="utf-8")
+        with mock.patch.object(harmony.sys, "stderr"):
+            self.assertEqual(harmony.chat_link(), "https://claude.ai/code")
+
     def test_ping_never_contains_the_brief(self):
         harmony.write("ntfy-topic.txt", "topic")
         with mock.patch.object(harmony, "run", return_value="SECRET"), mock.patch.object(harmony, "deliver", return_value=True), \
