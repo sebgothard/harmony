@@ -71,7 +71,7 @@ GMAILS = [tools_of(c) for c in CONNECTORS if c.startswith("claude.ai Gmail")]
 CALENDAR, SLACK = "mcp__claude_ai_Google_Calendar__", "mcp__claude_ai_Slack__slack_"
 ALLOWED = [g + t for g in GMAILS for t in ("search_threads", "get_thread", "create_draft")] + [
     CALENDAR + t for t in ("list_calendars", "list_events", "create_event", "update_event")] + [
-    SLACK + t for t in ("list_user_channels", "read_channel", "read_thread", "search_public_and_private", "read_user_profile")]
+    SLACK + t for t in ("list_user_channels", "read_channel", "read_thread", "search_public_and_private", "read_user_profile", "send_message_draft")]
 # Anything not in ALLOWED is refused anyway. Denying these as well hides them from Claude, which also saves usage.
 DENIED = [g + t for g in GMAILS for t in (
     "send_message", "reply", "forward", "trash_message", "trash_thread", "untrash_message", "untrash_thread",
@@ -81,7 +81,7 @@ DENIED = [g + t for g in GMAILS for t in (
     "get_draft", "update_draft", "delete_draft", "get_message", "download_gmail_attachment")] + [
     CALENDAR + t for t in ("delete_event", "respond_to_event", "suggest_time", "search_events", "get_event")] + [
     SLACK + t for t in (
-        "send_message", "send_message_draft", "schedule_message", "add_reaction", "create_conversation", "create_canvas",
+        "send_message", "schedule_message", "add_reaction", "create_conversation", "create_canvas",
         "update_canvas", "create_list", "update_list", "add_list_record", "update_list_record", "add_list_comment",
         "update_list_comment", "get_file_upload_url", "complete_file_upload", "get_reactions", "list_channel_members",
         "read_canvas", "read_file", "read_list", "read_list_comments", "search_channels", "search_emojis", "search_public",
@@ -89,7 +89,10 @@ DENIED = [g + t for g in GMAILS for t in (
     tools_of(c) + "*" for c in ("claude.ai Google Docs", "claude.ai Google Slides", "claude.ai Google Drive", "claude.ai Claude Docs",
                                 *CONFIG["unused_connectors"])] + [
     "Read(~/.claude/**)", "Read(~/.claude.json)", f"Read(/{HOME.as_posix()}/github-token*)", f"Read(/{HOME.as_posix()}/ntfy-topic.txt)"]
+# Only in the phone chat, and only after the user approves that one message. Gmail's reply and forward stay off: they don't show who gets the message.
+SENDS = [g + "send_message" for g in GMAILS] + [SLACK + "send_message"]
 SHEETS = "mcp__claude_ai_Google_Sheets__"
+CHAT_SHEETS = ("get_values", "append_values", "update_values")
 SHEETS_TOOLS = ("get_values", "append_values", "update_values", "update_formulas", "update_spreadsheet", "batch_clear_values",
                 "insert_dimension", "copy_sheet_to_another_spreadsheet", "get_spreadsheet")
 SHEET = CONFIG["sheet"]  # behind both phone widgets
@@ -404,18 +407,62 @@ def guard(call, chat=False):
     return "Only adding tasks, marking them done and updating the priorities are allowed."
 
 
+def slack_names(call):
+    """Remember what Slack calls each channel and person, from a channel list it just gave."""
+    text = json.dumps(call.get("tool_response"), ensure_ascii=False).replace("\\\\n", "\n").replace("\\n", "\n")
+    names = json.loads(read("slack-names.json", "{}")) | {id: name for name, id in re.findall(r"^### (.+)\n- \*\*ID:\*\* (\w+)$", text, re.M)}
+    write("slack-names.json", json.dumps(names))
+
+
+def approval(tool, args):
+    """The question to put to the user before a message goes out. Raises ValueError if they couldn't see from it what would be sent and to whom."""
+    fields = {"channel_id", "message", "thread_ts"} if tool.startswith(SLACK) else {"to", "cc", "subject", "body", "replyThreadId", "replyToMessageId"}
+    if set(args) - fields:
+        raise ValueError("Only use these fields: " + ", ".join(sorted(fields)))
+    if tool.startswith(SLACK):
+        name = json.loads(read("slack-names.json", "{}")).get(args.get("channel_id"))
+        if not name:
+            raise ValueError("List the channel first with slack_list_user_channels, including types im and mpim for people, and use the ID it gives.")
+        if not str(args.get("message", "")).strip():
+            raise ValueError("The message is empty.")
+        return f"Send this on Slack to {name}{', in a thread' * bool(args.get('thread_ts'))}?"
+    to, cc = args.get("to"), args.get("cc") or []
+    if not (to and all(isinstance(people, list) and all(isinstance(p, str) and "@" in p for p in people) for people in (to, cc))):
+        raise ValueError("Give to, and cc if needed, as lists of email addresses.")
+    if not (str(args.get("subject", "")).strip() and str(args.get("body", "")).strip()):
+        raise ValueError("Give a subject and a body.")
+    account = next(label for c, label in CONNECTORS.items() if tool.startswith(tools_of(c)))
+    return f"Send this email from {account} to {', '.join(to)}{', copying ' * bool(cc)}{', '.join(cc)}?"
+
+
+def chat_guard(call):
+    """The phone chat can put questions to the user, so refuse everything that isn't on its list instead of asking about it."""
+    tool = call["tool_name"]
+    if tool == "Read":
+        inside = Path(call["tool_input"]["file_path"]).resolve().is_relative_to((HOME / "chats").resolve())
+        return None if inside else "You can only read files in this folder."
+    if tool in ("ToolSearch", *(t for t in ALLOWED if not t.endswith("_event"))):
+        return None
+    if tool.startswith((SHEETS, CALENDAR)) and tool in [*ALLOWED, *(SHEETS + t for t in CHAT_SHEETS)]:
+        return guard(call, chat=True)
+    return "That tool is off."
+
+
 def limits(*sheets_tools, writes=True, chat=False):
     """The options that decide what Claude can do in a session."""
-    held_back = [] if writes else [t for t in ALLOWED if t.endswith(("create_draft", "create_event", "update_event"))]
+    held_back = [] if writes else [t for t in ALLOWED if t.endswith(("create_draft", "send_message_draft", "create_event", "update_event"))]
     allowed = [t for t in ALLOWED if t not in held_back] + [SHEETS + t for t in sheets_tools]
-    denied = DENIED + held_back + [SHEETS + t for t in SHEETS_TOOLS if t not in sheets_tools]
+    denied = [t for t in DENIED if not (chat and t in SENDS)] + held_back + [SHEETS + t for t in SHEETS_TOOLS if t not in sheets_tools]
     # Only exit code 2 blocks a call, so turn any other failure of the check into that.
     check = f"python3 {HOME.as_posix()}/harmony.py guard{' chat' * chat} || exit 2"
-    hook = {"hooks": {"PreToolUse": [{"matcher": f"{SHEETS}.*|{CALENDAR}(create|update)_event", "hooks": [{"type": "command", "command": check}]}]}}
+    matcher = ".*" if chat else f"{SHEETS}.*|{CALENDAR}(create|update)_event"
+    hook = {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": check}]}]}}
     if chat:
         # Exit code 2 would block the message, so ignore a failure here.
         news = f"python3 {HOME.as_posix()}/harmony.py news {version(template('chat-instructions.md'))} || true"
         hook["hooks"]["UserPromptSubmit"] = [{"hooks": [{"type": "command", "command": news}]}]
+        names = f"python3 {HOME.as_posix()}/harmony.py slack-names"
+        hook["hooks"]["PostToolUse"] = [{"matcher": SLACK + "list_user_channels", "hooks": [{"type": "command", "command": names}]}]
     return ["--tools", "Read", "--allowedTools", ",".join(allowed), "--disallowedTools", ",".join(denied), "--settings", json.dumps(hook)]
 
 
@@ -527,21 +574,36 @@ def chat():
     os.chdir(HOME / "chats")
     (HOME / "chats/new-instructions.md").unlink(missing_ok=True)
     os.execvpe("claude", [
-        "claude", "--remote-control", "Harmony", "--model", MODEL, *limits("get_values", "append_values", "update_values", chat=True),
-        # Refuse instead of asking, so the Enter that deliver() types can never approve anything.
-        "--permission-mode", "dontAsk", "--append-system-prompt", template("chat-instructions.md")], os.environ | WAIT)
+        "claude", "--remote-control", "Harmony", "--model", MODEL, *limits(*CHAT_SHEETS, chat=True),
+        # This mode can ask the user, which sending needs. chat_guard refuses everything else that would lead to a question.
+        "--permission-mode", "default", "--append-system-prompt", template("chat-instructions.md")], os.environ | WAIT)
 
 
 def deliver(brief):
-    """Have the phone chat show a brief. Returns whether the chat was running."""
+    """Have the phone chat show a brief. Returns whether it could."""
     # The chat reads the brief from a file, so words from other people's messages never arrive as if the user typed them.
     write("chats/latest-brief.md", brief + "\n")
-    tmux = ["tmux", "-S", str(HOME / "chat.sock"), "send-keys", "-t", "harmony"]
-    for keys in (["-l", "New brief: read latest-brief.md and show it."], ["Enter"]):
-        if subprocess.run(tmux + keys, capture_output=True).returncode:
-            return False
-        time.sleep(1)
-    return True
+    def tmux(command, *args):
+        return subprocess.run(["tmux", "-S", str(HOME / "chat.sock"), command, "-t", "harmony", *args], capture_output=True, text=True, encoding="utf-8")
+
+    def ready(text=""):
+        # The input box is the ❯ under a full line. While a question about sending is open, Enter could answer it.
+        screen = tmux("capture-pane", "-p").stdout
+        return bool(re.search(rf"^─+\n❯\s*{re.escape(text)}", screen, re.M)) and not re.search(r"^\s*(❯\s*)?\d\. (Yes|No)\b", screen, re.M)
+
+    line = "New brief: read latest-brief.md and show it."
+    for attempt in range(30):
+        if ready():
+            break
+        time.sleep(5)
+    else:
+        return False
+    tmux("send-keys", "-l", line)
+    time.sleep(1)
+    if not ready(line):
+        tmux("send-keys", "C-u")
+        return False
+    return tmux("send-keys", "Enter").returncode == 0
 
 
 def chat_link():
@@ -587,8 +649,19 @@ def ping(title, message):
 
 def main(args):
     os.umask(0o077)
+    if args == ["slack-names"]:
+        return slack_names(json.load(sys.stdin))
     if args[:1] == ["guard"]:
-        reason = guard(json.load(sys.stdin), chat=args[1:] == ["chat"])
+        call, in_chat = json.load(sys.stdin), args[1:] == ["chat"]
+        if in_chat and call["tool_name"] in SENDS:
+            try:
+                question = approval(call["tool_name"], call["tool_input"])
+            except ValueError as error:
+                print(error, file=sys.stderr)
+                sys.exit(2)
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": question}}))
+            return
+        reason = chat_guard(call) if in_chat else guard(call)
         if reason:
             print(reason, file=sys.stderr)  # Claude sees this and can correct the call
             sys.exit(2)
@@ -631,7 +704,7 @@ def main(args):
     if brief:
         shown = deliver(brief)  # straight away, so the chat is ready when the notification arrives
         time.sleep(max(0, (at - datetime.now(now.tzinfo)).total_seconds()))
-        where = "Open the Harmony chat to read it." if shown else "The phone chat isn't running, so it's only on the VPS."
+        where = "Open the Harmony chat to read it." if shown else "The chat was busy or off. Answer any question open there, then ask for the latest brief."
         pinged = ping(f"Harmony: {kind}", where)
         if not (shown and pinged):
             sys.exit(f"Shown in the phone chat: {shown}. Notification sent: {pinged}.")

@@ -1,6 +1,6 @@
 # Harmony
 
-A personal assistant that runs [Claude Code](https://claude.com/claude-code) on a schedule on a small Linux server. It reads your email, calendars, Slack, WhatsApp, GitHub and, if you want, Discord notifications, and writes short briefs at set times. It keeps your calendar and to-do list up to date, and can save email drafts. It never sends anything.
+A personal assistant that runs [Claude Code](https://claude.com/claude-code) on a schedule on a small Linux server. It reads your email, calendars, Slack, WhatsApp, GitHub and, if you want, Discord notifications, and writes short briefs at set times. It keeps your calendar and to-do list up to date, and can save email and Slack drafts. It only sends an email or Slack message from the phone chat, after you approve that exact message. Briefs never send.
 
 - **Briefs:** a morning brief, check-ins through the day, an evening wrap-up and an end of day digest. The times are in `SLOTS` in `brief/harmony.py`.
 - **Phone chat:** briefs appear in a Claude Remote Control chat, where you can ask about them.

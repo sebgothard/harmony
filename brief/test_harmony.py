@@ -143,7 +143,7 @@ class HarmonyTest(unittest.TestCase):
     def test_only_safe_tools_are_allowed(self):
         self.assertEqual({t.split("__")[-1] for t in harmony.ALLOWED},
                          {"search_threads", "get_thread", "create_draft", "list_calendars", "list_events", "create_event", "update_event", "slack_list_user_channels",
-                          "slack_read_channel", "slack_read_thread", "slack_search_public_and_private", "slack_read_user_profile"})
+                          "slack_read_channel", "slack_read_thread", "slack_search_public_and_private", "slack_read_user_profile", "slack_send_message_draft"})
         self.assertFalse(set(harmony.ALLOWED) & set(harmony.DENIED))
         _, called = self.go("digest", claude("<brief>x</brief><memory>m</memory>"))
         args = called.call_args.args[0]
@@ -234,17 +234,67 @@ class HarmonyTest(unittest.TestCase):
             opened.side_effect = [cut] * 3
             self.assertIn("GitHub (work) couldn't be read", harmony.github(MONDAY)[1])
 
-    def test_chat_has_the_same_limits_and_never_asks(self):
+    def test_chat_refuses_all_but_its_list_and_asks_before_sending(self):
         (self.home / "chats").mkdir()
         with mock.patch.object(harmony.os, "chdir"), mock.patch.object(harmony.os, "execvpe") as started:
             harmony.chat()
         args = started.call_args.args[1]
-        self.assertEqual(args[args.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(args[args.index("--permission-mode") + 1], "default")
         denied = args[args.index("--disallowedTools") + 1].split(",")
-        self.assertLessEqual(set(harmony.DENIED), set(denied))
+        self.assertEqual(set(harmony.DENIED) - set(denied), set(harmony.SENDS))
+        self.assertFalse(set(args[args.index("--allowedTools") + 1].split(",")) & set(harmony.SENDS))
         self.assertIn(harmony.SHEETS + "update_spreadsheet", denied)
         self.assertIn("guard chat || exit 2", args[args.index("--settings") + 1])
-        self.assertIn("mcp__claude_ai_Slack__slack_send_message", harmony.DENIED)
+        self.assertEqual(json.loads(args[args.index("--settings") + 1])["hooks"]["PreToolUse"][0]["matcher"], ".*")
+        briefs = harmony.limits("get_values", "append_values")
+        self.assertLessEqual(set(harmony.SENDS), set(briefs[briefs.index("--disallowedTools") + 1].split(",")))
+
+    def decide(self, tool, args):
+        """What the chat's check says about a call: "ask: <question>", "no: <reason>" or "yes"."""
+        call, out, err = io.StringIO(json.dumps({"tool_name": tool, "tool_input": args})), io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdin", call), mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            try:
+                harmony.main(["guard", "chat"])
+            except SystemExit as stop:
+                self.assertEqual(stop.code, 2)
+                return "no: " + err.getvalue().strip()
+        if not out.getvalue():
+            return "yes"
+        answer = json.loads(out.getvalue())["hookSpecificOutput"]
+        return f"{answer['permissionDecision']}: {answer['permissionDecisionReason']}"
+
+    def test_sending_asks_and_names_the_recipient(self):
+        gmail, work, slack = harmony.SENDS
+        mail = {"to": ["al@example.com"], "subject": "Hi", "body": "Text"}
+        self.assertEqual(self.decide(gmail, mail), "ask: Send this email from personal Gmail to al@example.com?")
+        self.assertEqual(self.decide(work, mail | {"cc": ["bo@example.com"], "replyThreadId": "t"}),
+                         "ask: Send this email from work Gmail to al@example.com, copying bo@example.com?")
+        for bad in ({"draftId": "d"}, mail | {"bcc": ["x@example.com"]}, mail | {"attachments": []}, mail | {"htmlBody": "x"},
+                    mail | {"to": []}, mail | {"to": "al@example.com"}, mail | {"to": [1]}, mail | {"body": " "}, {}):
+            self.assertTrue(self.decide(gmail, bad).startswith("no: "), bad)
+        message = {"channel_id": "D1", "message": "Hello"}
+        self.assertIn("List the channel first", self.decide(slack, message))
+        listed = {"result": "## My Channels\n\n### #general\n- **ID:** C1\n- **Type:** Public Channel\n\n### DM with Al Example\n- **ID:** D1\n- **User ID:** U1\n"}
+        for reply in (listed, [{"type": "text", "text": json.dumps(listed)}]):
+            harmony.write("slack-names.json", "{}")
+            harmony.slack_names({"tool_response": reply})
+            self.assertEqual(json.loads(harmony.read("slack-names.json")), {"C1": "#general", "D1": "DM with Al Example"})
+        self.assertEqual(self.decide(slack, message), "ask: Send this on Slack to DM with Al Example?")
+        self.assertEqual(self.decide(slack, message | {"channel_id": "C1", "thread_ts": "1.2"}), "ask: Send this on Slack to #general, in a thread?")
+        for bad in (message | {"channel_id": "U1"}, message | {"message": ""}, message | {"draft_id": "d"}):
+            self.assertTrue(self.decide(slack, bad).startswith("no: "), bad)
+
+    def test_chat_never_asks_about_anything_else(self):
+        chats = self.home / "chats"
+        gmail = harmony.GMAILS[0]
+        for tool, args in (("Read", {"file_path": str(chats / "latest-brief.md")}), ("ToolSearch", {}), (gmail + "search_threads", {}),
+                           (harmony.SLACK + "send_message_draft", {}), (harmony.CALENDAR + "list_events", {})):
+            self.assertEqual(self.decide(tool, args), "yes", tool)
+        for tool, args in (("Read", {"file_path": str(self.home / "memory.md")}), ("Read", {"file_path": str(chats / "../memory.md")}), ("Bash", {}),
+                           (gmail + "reply", {}), (gmail + "forward", {}), (harmony.SLACK + "schedule_message", {}), ("mcp__other__thing", {}),
+                           (harmony.SHEETS + "update_spreadsheet", {}), (harmony.CALENDAR + "delete_event", {}),
+                           (harmony.CALENDAR + "create_event", {"calendarId": "someone else"})):
+            self.assertTrue(self.decide(tool, args).startswith("no: "), tool)
 
     def test_running_chat_is_told_about_new_instructions(self):
         harmony.write("chat-instructions.md", "Rules. {about}")
@@ -347,7 +397,7 @@ class HarmonyTest(unittest.TestCase):
             harmony.main([])
         args, prompt = called.call_args.args[0], called.call_args.kwargs["input"]
         self.assertEqual(args[args.index("--model") + 1], "haiku")
-        for tool in ("create_draft", "create_event", "update_event"):
+        for tool in ("create_draft", "send_message_draft", "create_event", "update_event"):
             self.assertNotIn(tool, args[args.index("--allowedTools") + 1])
             self.assertIn(tool, args[args.index("--disallowedTools") + 1])
         for part in ("PICK", "KEEP", "motor ordered", "Updated: 2026-12-28T14:35:00Z", harmony.SHEET):
@@ -357,14 +407,26 @@ class HarmonyTest(unittest.TestCase):
             harmony.priorities(MONDAY)
 
     def test_delivery_never_types_the_brief(self):
-        ok, down = subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 1)
-        with mock.patch.object(harmony.time, "sleep"), mock.patch.object(harmony.subprocess, "run", return_value=ok) as typed:
-            self.assertTrue(harmony.deliver("SECRET"))
-        self.assertNotIn("SECRET", str(typed.call_args_list))
-        self.assertEqual(typed.call_args.args[0][-1], "Enter")
+        line = "New brief: read latest-brief.md and show it."
+        empty, filled, old = "────\n❯\n────", f"────\n❯ {line}\n────", f"❯ {line}\n● Done\n────\n❯\n────"
+        question = " Do you want to proceed?\n ❯ 1. Yes\n   3. No\n"
+        def go(*screens):
+            """Deliver with the chat showing these screens in turn. Returns whether it worked, and the keys pressed."""
+            screens, keys = list(screens), []
+            def run(command, **_):
+                if command[3] == "capture-pane":
+                    return subprocess.CompletedProcess([], 0, screens.pop(0) if len(screens) > 1 else screens[0], "")
+                keys.append(command[-1])
+                return subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(harmony.time, "sleep"), mock.patch.object(harmony.subprocess, "run", side_effect=run):
+                return harmony.deliver("SECRET"), keys
+        self.assertEqual(go(empty, filled), (True, [line, "Enter"]))
         self.assertEqual(harmony.read("chats/latest-brief.md"), "SECRET\n")
-        with mock.patch.object(harmony.subprocess, "run", return_value=down):
-            self.assertFalse(harmony.deliver("x"))
+        self.assertEqual(go(question, question + empty, empty, filled), (True, [line, "Enter"]))  # waits for the answer
+        self.assertEqual(go(question), (False, []))
+        self.assertEqual(go(""), (False, []))  # the chat is down
+        for late in (question, question + filled, old):  # a question came up while typing, or the line isn't in the box
+            self.assertEqual(go(empty, late), (False, [line, "C-u"]))
 
     def test_discord_joins_once_it_is_set_up(self):
         self.assertNotIn("# Discord", harmony.build_prompt("check-in", MONDAY, "x", MONDAY)[0])
