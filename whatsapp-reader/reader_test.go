@@ -127,6 +127,36 @@ func TestLoadChats(t *testing.T) {
 	}
 }
 
+func TestGroupsChosenLater(t *testing.T) {
+	dir := t.TempDir()
+	save := func(name, body string) { os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600) }
+	save("chats.txt", "111@g.us FS team\n")
+	for body, want := range map[string]int{"": 1, "\n": 1, "222@g.us New one\n": 2, "broken\n": -1} {
+		save("follow.txt", body)
+		chats, err := loadAll(dir)
+		if (err != nil) != (want < 0) || err == nil && len(chats) != want {
+			t.Errorf("%q: got %v, %v", body, chats, err)
+		}
+	}
+	os.Remove(filepath.Join(dir, "follow.txt"))
+	chats, err := loadAll(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &reader{chats: chats}
+	community := &types.GroupInfo{JID: types.NewJID("333", types.GroupServer)}
+	community.IsParent = true
+	unread := &types.GroupInfo{JID: other}
+	unread.Name = "Trip\n444@g.us Fake"
+	path := filepath.Join(dir, "groups.txt")
+	if err := r.writeGroups(path, []*types.GroupInfo{{JID: fs}, unread, community}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "222@g.us Trip 444@g.us Fake\n" {
+		t.Errorf("got %q", b)
+	}
+}
+
 func TestSessionStoreOpens(t *testing.T) {
 	c, err := newClient(t.Context(), t.TempDir())
 	if err != nil {

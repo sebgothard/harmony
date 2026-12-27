@@ -10,6 +10,10 @@
   },
   "unused_connectors": ["claude.ai Google Calendar 5e6f7a8b"],
   "sheet": "YOUR_SPREADSHEET_ID",
+  "calendars": {
+    "main calendar (travel, appointments and everything else)": "alex@example.com",
+    "Work": "YOUR_WORK_CALENDAR_ID@group.calendar.google.com"
+  },
   "github_user": "alex-example",
   "github": {
     "work": {"token_file": "github-token.txt", "repos": "orgs/example-org/repos", "own_pushes": false},

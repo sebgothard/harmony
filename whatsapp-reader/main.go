@@ -130,6 +130,16 @@ func setup(ctx context.Context, dir string, link bool) error {
 	}
 }
 
+func (r *reader) checkGroups(ctx context.Context, c *whatsmeow.Client, dir string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	groups, err := c.GetJoinedGroups(ctx)
+	if err != nil {
+		return err
+	}
+	return r.writeGroups(filepath.Join(dir, "export", "groups.txt"), groups)
+}
+
 func signalOnce(ch chan struct{}) {
 	select {
 	case ch <- struct{}{}:
@@ -138,7 +148,7 @@ func signalOnce(ch chan struct{}) {
 }
 
 func run(ctx context.Context, dir string) error {
-	chats, err := loadChats(filepath.Join(dir, "chats.txt"))
+	chats, err := loadAll(dir)
 	if err != nil {
 		return err
 	}
@@ -193,10 +203,24 @@ func run(ctx context.Context, dir string) error {
 	}
 	defer c.Disconnect()
 	next := time.After(20 * time.Second) // first export soon after starting, then every 5 minutes
+	var checked time.Time
 	for {
 		select {
 		case <-next:
 			next = time.After(5 * time.Minute)
+			if chats, err := loadAll(dir); err != nil {
+				log.Print("kept the old list of groups: ", err)
+			} else {
+				r.mu.Lock()
+				r.chats = chats
+				r.mu.Unlock()
+			}
+			if c.IsConnected() && time.Since(checked) > 3*time.Hour {
+				checked = time.Now() // also after a failure, so that WhatsApp is never asked often
+				if err := r.checkGroups(ctx, c, dir); err != nil {
+					log.Print("could not check for new groups: ", err)
+				}
+			}
 			status := "connected"
 			if !c.IsConnected() {
 				status = "NOT CONNECTED, trying to reconnect. Recent messages may be missing."

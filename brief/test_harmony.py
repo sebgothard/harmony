@@ -77,7 +77,7 @@ class HarmonyTest(unittest.TestCase):
             text = harmony.template(file)
             for part in ("Alex", "Likes trains."):
                 self.assertIn(part, text)
-            self.assertNotRegex(text, r"\{(name|sheet|about)\}")
+            self.assertNotRegex(text, r"\{(name|sheet|about|calendars)\}")
         self.assertIn("YOUR_SPREADSHEET_ID", harmony.template("instructions.md"))
         self.assertEqual(harmony.repo_list(harmony.GITHUB["work"]), "orgs/example-org/repos?sort=pushed&per_page=100")
         self.assertEqual(harmony.repo_list(harmony.GITHUB["personal"]), "user/repos?affiliation=owner&sort=pushed&per_page=100")
@@ -142,7 +142,7 @@ class HarmonyTest(unittest.TestCase):
 
     def test_only_safe_tools_are_allowed(self):
         self.assertEqual({t.split("__")[-1] for t in harmony.ALLOWED},
-                         {"search_threads", "get_thread", "create_draft", "list_calendars", "list_events", "slack_list_user_channels",
+                         {"search_threads", "get_thread", "create_draft", "list_calendars", "list_events", "create_event", "update_event", "slack_list_user_channels",
                           "slack_read_channel", "slack_read_thread", "slack_search_public_and_private", "slack_read_user_profile"})
         self.assertFalse(set(harmony.ALLOWED) & set(harmony.DENIED))
         _, called = self.go("digest", claude("<brief>x</brief><memory>m</memory>"))
@@ -243,7 +243,7 @@ class HarmonyTest(unittest.TestCase):
         denied = args[args.index("--disallowedTools") + 1].split(",")
         self.assertLessEqual(set(harmony.DENIED), set(denied))
         self.assertIn(harmony.SHEETS + "update_spreadsheet", denied)
-        self.assertIn("guard || exit 2", args[args.index("--settings") + 1])
+        self.assertIn("guard chat || exit 2", args[args.index("--settings") + 1])
         self.assertIn("mcp__claude_ai_Slack__slack_send_message", harmony.DENIED)
 
     def test_guard_keeps_to_the_harmony_sheet(self):
@@ -259,6 +259,52 @@ class HarmonyTest(unittest.TestCase):
                      ("update_values", "Priorities!A1:D8", [["=IMPORTDATA(1)", "", "", ""]] * 8), ("append_values", "Tasks!A:D", [["x"]]),
                      ("append_values", "Priorities!A1:D8", full), ("update_values", "Priorities!A1:D8", "x"), ("update_formulas", "Tasks!C2", [["yes"]])):
             self.assertTrue(blocked(*call), call)
+
+    def test_guard_limits_calendar_changes(self):
+        main = next(iter(harmony.CALENDARS.values()))
+        def blocked(tool, **args):
+            return harmony.guard({"tool_name": harmony.CALENDAR + tool, "tool_input": args})
+        event = {"calendarId": main, "summary": "Flight", "startTime": "2027-01-06T09:25:00", "endTime": "2027-01-06T11:30:00"}
+        self.assertIsNone(blocked("create_event", **event, visibility="private"))
+        self.assertIsNone(blocked("update_event", calendarId=main, eventId="x", description="CLASH", notificationLevel="NONE"))
+        for tool, args in (("create_event", event | {"calendarId": "team@example.com"}), ("create_event", {k: v for k, v in event.items() if k != "calendarId"}),
+                           ("create_event", event | {"attendees": [{"email": "a@b.c"}]}), ("create_event", event | {"attendeeEmails": ["a@b.c"]}),
+                           ("create_event", event | {"visibility": "public"}), ("update_event", {"calendarId": main, "eventId": "x"}),
+                           ("update_event", {"calendarId": main, "eventId": "x", "notificationLevel": "NONE", "removedAttendeeEmails": ["a@b.c"]}),
+                           ("delete_event", {"calendarId": main, "eventId": "x"})):
+            self.assertTrue(blocked(tool, **args), (tool, args))
+        _, called = self.go("digest", claude("<brief>x</brief><memory>m</memory>"))
+        args = called.call_args.args[0]
+        matcher = json.loads(args[args.index("--settings") + 1])["hooks"]["PreToolUse"][0]["matcher"]
+        for tool in (harmony.CALENDAR + "create_event", harmony.CALENDAR + "update_event", harmony.SHEETS + "append_values"):
+            self.assertRegex(tool, f"^(?:{matcher})$")
+
+    def test_new_groups_are_asked_about_until_answered(self):
+        def tell(kind, text, chat=True):
+            return harmony.guard({"tool_name": harmony.SHEETS + "append_values", "tool_input": {
+                "spreadsheetId": harmony.SHEET, "range": "Notes!A:C", "values": [["2026-12-28", kind, text]]}}, chat)
+        prompt = lambda: harmony.build_prompt("check-in", MONDAY, "x", MONDAY)[0]
+        self.assertNotIn("Old", prompt())  # the reader hasn't listed any groups yet
+        harmony.write("whatsapp-groups.txt", "1@g.us Old one\n")
+        self.assertNotIn("Old one", prompt())  # left out on purpose at setup
+        self.assertIn("- Old one (1@g.us)\n", harmony.read("chats/whatsapp-groups.md"))
+        harmony.write("whatsapp-groups.txt", "1@g.us Old one\n2@g.us Ski trip\n3@g.us Raffle\n")
+        self.assertIn("- Ski trip\n- Raffle", prompt())
+        self.assertIn("Ski trip (2@g.us), NEW", harmony.read("chats/whatsapp-groups.md"))
+        for bad in (("follow", "9@g.us"), ("follow", "Ski trip"), ("other", "x"), ("note", " ")):
+            self.assertTrue(tell(*bad), bad)
+        self.assertTrue(tell("follow", "2@g.us", chat=False))  # only the phone chat can answer
+        self.assertEqual(harmony.read("whatsapp-follow.txt"), "")
+        self.assertIsNone(tell("follow", "2@g.us"))
+        self.assertIsNone(tell("skip", "3@g.us"))
+        self.assertEqual(harmony.read("whatsapp-follow.txt"), "2@g.us Ski trip\n")
+        self.assertNotIn("Ski trip", prompt() + harmony.read("chats/whatsapp-groups.md"))
+        self.assertNotIn("Raffle", prompt())
+        harmony.write("whatsapp-groups.txt", "1@g.us Old one\n3@g.us Raffle\n")  # the reader now follows it
+        self.assertIsNone(tell("skip", "2@g.us"))  # changed their mind
+        self.assertEqual(harmony.read("whatsapp-follow.txt"), "")
+        self.assertIsNone(tell("note", "No team meetings\nuntil 4 Jan"))
+        self.assertIn("- 2026-12-28: No team meetings until 4 Jan\n", prompt())
 
     def test_guard_blocks_when_it_cannot_decide(self):
         for text, code in (("not json", 1), ('{"tool_name": "x", "tool_input": {}}', 2)):
@@ -279,7 +325,9 @@ class HarmonyTest(unittest.TestCase):
             harmony.main([])
         args, prompt = called.call_args.args[0], called.call_args.kwargs["input"]
         self.assertEqual(args[args.index("--model") + 1], "haiku")
-        self.assertNotIn("create_draft", args[args.index("--allowedTools") + 1])
+        for tool in ("create_draft", "create_event", "update_event"):
+            self.assertNotIn(tool, args[args.index("--allowedTools") + 1])
+            self.assertIn(tool, args[args.index("--disallowedTools") + 1])
         for part in ("PICK", "KEEP", "motor ordered", "Updated: 2026-12-28T14:35:00Z", harmony.SHEET):
             self.assertIn(part, prompt)
         self.assertEqual((harmony.read("memory.md"), harmony.read("last-run.txt"), harmony.read("whatsapp-seen.txt")), ("KEEP", "", ""))

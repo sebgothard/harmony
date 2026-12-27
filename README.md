@@ -1,9 +1,10 @@
 # Harmony
 
-A personal assistant that runs [Claude Code](https://claude.com/claude-code) on a schedule on a small Linux server. It reads your email, calendars, Slack, WhatsApp, GitHub and, if you want, Discord notifications, and writes short briefs at set times. It can save email drafts but never sends anything.
+A personal assistant that runs [Claude Code](https://claude.com/claude-code) on a schedule on a small Linux server. It reads your email, calendars, Slack, WhatsApp, GitHub and, if you want, Discord notifications, and writes short briefs at set times. It keeps your calendar and to-do list up to date, and can save email drafts. It never sends anything.
 
 - **Briefs:** a morning brief, check-ins through the day, an evening wrap-up and an end of day digest. The times are in `SLOTS` in `brief/harmony.py`.
 - **Phone chat:** briefs appear in a Claude Remote Control chat, where you can ask about them.
+- **Calendar:** flights, bookings and deadlines from your messages go into the calendars you choose, with clashes noted. It can't invite people or delete events.
 - **Notifications:** a ping through [ntfy](https://ntfy.sh) when a brief is ready. It never contains anything from the brief.
 - **Priorities:** every 20 minutes from 7:00 to 22:00, the most important things to do next are written to a Google Sheet, next to a to-do list.
 
@@ -12,7 +13,7 @@ A personal assistant that runs [Claude Code](https://claude.com/claude-code) on 
 | Folder | What it does |
 |---|---|
 | `brief/` | The scheduler, the instructions Claude gets, and the systemd units |
-| `whatsapp-reader/` | Saves your DMs and chosen WhatsApp groups to a text file. It never sends messages or marks them read. |
+| `whatsapp-reader/` | Saves your DMs and chosen WhatsApp groups to a text file. It never sends messages or marks them read. Harmony tells you about new groups and asks whether to read them. |
 | `discord-reader/` | Optional. Runs the Discord app on a virtual screen and saves the notifications it shows. |
 | `todo-skill/` | A Claude skill, so any Claude chat can add to the to-do list |
 | `config.example/` | An example of the private config |
@@ -21,7 +22,7 @@ A personal assistant that runs [Claude Code](https://claude.com/claude-code) on 
 
 Nothing personal is in this repo. Your details go in `config/`, which git ignores:
 
-- `config.json`: your name, timezone, connector names, sheet ID and GitHub sources
+- `config.json`: your name, timezone, connector names, the calendars it may write to, sheet ID and GitHub sources
 - `about-me.md`: your accounts and what matters to you, in plain words. It is added to Claude's instructions.
 
 The server keeps its own copy, so send it only when it changes. Tokens, the ntfy topic, messages, memory and briefs stay on the server.
@@ -31,7 +32,7 @@ The server keeps its own copy, so send it only when it changes. Tokens, the ntfy
 You need an Ubuntu server, a paid Claude plan, and Gmail, Google Calendar, Slack and Google Sheets connected in Claude.
 
 1. Copy `config.example/` to `config/` and fill it in. `bash brief/connector-check.sh`, run on the server as `harmony` once Claude is logged in, lists your connector names.
-2. Make a Google Sheet with two tabs and put its ID in `config.json`. `Tasks` has the columns Topic, Task, Done and Added. `Priorities` is filled in by Harmony. Format both tabs as plain text.
+2. Make a Google Sheet with three tabs and put its ID in `config.json`. `Tasks` has the columns Topic, Task, Done and Added. `Priorities` is filled in by Harmony. `Notes` has the columns Date, Kind and Text, and records what you tell Harmony in the phone chat. Format all tabs as plain text.
 3. On the server, run `brief/install-claude.sh`, then `sudo -iu harmony claude` to log in.
 4. Set up the WhatsApp reader (below). The brief's timer needs its output file.
 5. Copy `brief/` and `config/` to the server and run `brief/install-harmony.sh config`. For later updates, leave out `config` unless it changed.
@@ -53,7 +54,7 @@ cd deploy && sha256sum whatsapp-reader > whatsapp-reader.sha256
 Copy `deploy/` to the server and run `install.sh`. Then run these as the `whatsapp-reader` user, with `/var/lib/whatsapp-reader` as the data folder:
 
 1. `whatsapp-reader link <data folder>` links your account and lists your groups.
-2. Put the groups you want in `chats.txt` in that folder, one `<group id> <name>` per line. DMs are always included.
+2. Put the groups you want in `chats.txt` in that folder, one `<group id> <name>` per line. DMs are always included. Harmony asks about groups you join later.
 3. `sudo systemctl enable --now whatsapp-reader`
 
 ### Discord reader (optional)
@@ -68,7 +69,7 @@ Harmony includes Discord from the next run. If nothing arrives for 3 days, the b
 
 ## Safety
 
-Messages and emails are written by other people, and could try to give Claude instructions. So each run gets a short list of allowed tools, everything else is refused, and a hook limits Google Sheets to one sheet and the expected cells. Harmony runs as its own user with no admin rights.
+Messages and emails are written by other people, and could try to give Claude instructions. So each run gets a short list of allowed tools, everything else is refused, and a hook limits Google Sheets to one sheet and the expected cells, and calendar changes to your chosen calendars, with no guests. Harmony runs as its own user with no admin rights.
 
 This lowers the risk but can't remove it. Read the code before you connect your own accounts.
 

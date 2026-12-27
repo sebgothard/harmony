@@ -3,10 +3,14 @@ package main
 import (
 	"bufio"
 	"database/sql"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -19,6 +23,7 @@ const keepFor = 7 * 24 * time.Hour
 
 type reader struct {
 	db    *sql.DB
+	mu    sync.Mutex        // messages arrive while the list of groups is being replaced
 	chats map[string]string // group ID -> name; other groups are never saved
 	out   string
 	// WhatsApp uses two IDs per person. phoneID turns either into one, so a chat isn't split in two.
@@ -42,6 +47,44 @@ func hideCodes(s string) string {
 	}
 	return s
 }
+
+func (r *reader) group(id string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	name, ok := r.chats[id]
+	return name, ok
+}
+
+// loadAll adds the groups that were chosen later, in follow.txt, to those from the setup.
+func loadAll(dir string) (map[string]string, error) {
+	chats, err := loadChats(filepath.Join(dir, "chats.txt"))
+	if err != nil {
+		return nil, err
+	}
+	later, err := loadChats(filepath.Join(dir, "follow.txt"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errNoGroups) {
+		return nil, err
+	}
+	maps.Copy(chats, later)
+	return chats, nil
+}
+
+// writeGroups lists the groups that aren't followed, so that Harmony can ask about new ones.
+func (r *reader) writeGroups(path string, groups []*types.GroupInfo) error {
+	var b strings.Builder
+	for _, g := range groups {
+		// A community itself has no messages, only the groups in it do.
+		if _, ok := r.group(g.JID.String()); !ok && !g.IsParent {
+			fmt.Fprintf(&b, "%s %s\n", g.JID, oneLine(g.Name))
+		}
+	}
+	if err := os.WriteFile(path+".tmp", []byte(b.String()), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}
+
+var errNoGroups = errors.New("lists no groups")
 
 // loadChats reads lines of "<group id> <name>". DMs are always saved, so they are not listed.
 func loadChats(path string) (map[string]string, error) {
@@ -71,7 +114,7 @@ func loadChats(path string) (map[string]string, error) {
 		return nil, err
 	}
 	if len(chats) == 0 {
-		return nil, fmt.Errorf("%s lists no groups", path)
+		return nil, fmt.Errorf("%s %w", path, errNoGroups)
 	}
 	return chats, nil
 }
@@ -95,7 +138,7 @@ func (r *reader) handle(m *events.Message) error {
 	chat := m.Info.Chat.String()
 	if isDM(m.Info.Chat) {
 		chat = r.phoneID(m.Info.Chat.ToNonAD()).String()
-	} else if _, ok := r.chats[chat]; !ok {
+	} else if _, ok := r.group(chat); !ok {
 		return nil
 	}
 	if m.IsViewOnce {
@@ -183,7 +226,7 @@ func (r *reader) export(now time.Time, status string) error {
 		if err := rows.Scan(&chat, &ts, &name, &body); err != nil {
 			return err
 		}
-		title, ok := r.chats[chat]
+		title, ok := r.group(chat)
 		if jid, err := types.ParseJID(chat); err == nil && isDM(jid) {
 			title, ok = "DM: "+chat, true
 			if chat != last {

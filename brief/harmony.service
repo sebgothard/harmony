@@ -8,6 +8,9 @@ Type=oneshot
 User=harmony
 # Runs as root only to hand Harmony a copy of the WhatsApp export. Harmony can't open the reader's own folder.
 ExecStartPre=-+/usr/bin/install -o harmony -g harmony -m 600 /var/lib/whatsapp-reader/export/whatsapp.txt /home/harmony/whatsapp.txt
+# The groups that aren't followed go to Harmony, and the ones chosen in the phone chat go back to the reader.
+ExecStartPre=-+/usr/bin/install -o harmony -g harmony -m 600 /var/lib/whatsapp-reader/export/groups.txt /home/harmony/whatsapp-groups.txt
+ExecStartPre=-+/bin/sh -c 'test -e /home/harmony/whatsapp-follow.txt || exit 0; text=$$(runuser -u harmony -- cat /home/harmony/whatsapp-follow.txt) && printf "%%s\\n" "$$text" | install -o whatsapp-reader -g whatsapp-reader -m 600 /dev/stdin /var/lib/whatsapp-reader/follow.txt'
 # Discord's app is large and faces the internet, so root never opens a path that it controls: the reader's own user reads the file.
 ExecStartPre=-+/bin/sh -c 'text=$$(runuser -u discord-reader -- cat /home/discord-reader/export/discord.txt) && printf "%%s\\n" "$$text" | install -o harmony -g harmony -m 600 /dev/stdin /home/harmony/discord.txt'
 ExecStart=/usr/bin/python3 /home/harmony/harmony.py
