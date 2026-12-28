@@ -168,14 +168,19 @@ func TestSessionStoreOpens(t *testing.T) {
 	c.Store.Container.(interface{ Close() error }).Close()
 }
 
-func TestNeverSends(t *testing.T) {
-	for _, f := range []string{"main.go", "store.go"} {
+// The one call that sends is behind the socket, which only the phone chat uses, after the user approved the message.
+func TestSendsInOnePlaceOnly(t *testing.T) {
+	var found []string
+	for _, f := range []string{"main.go", "store.go", "send.go"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m := regexp.MustCompile(`\.(Send\w*|MarkRead|Upload\w*|DangerousInternals)\(`).Find(b); m != nil {
-			t.Errorf("%s calls %s", f, m)
+		for _, m := range regexp.MustCompile(`\.(Send\w*|MarkRead|Upload\w*|DangerousInternals)\(`).FindAll(b, -1) {
+			found = append(found, f+string(m))
 		}
+	}
+	if len(found) != 1 || found[0] != "main.go.SendMessage(" {
+		t.Errorf("unexpected calls: %v", found)
 	}
 }

@@ -10,6 +10,7 @@ harmony.py tz Europe/London  set where you are
 harmony.py github <name>   save the read-only token for one of the GitHub sources in config.json
 harmony.py ping            show the ntfy topic for phone notifications, and send a test
 harmony.py chat            the phone chat, kept running by harmony-chat.service
+harmony.py whatsapp        the phone chat's WhatsApp tools, started by the chat itself
 """
 import getpass
 import hashlib
@@ -18,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -90,7 +92,8 @@ DENIED = [g + t for g in GMAILS for t in (
                                 *CONFIG["unused_connectors"])] + [
     "Read(~/.claude/**)", "Read(~/.claude.json)", f"Read(/{HOME.as_posix()}/github-token*)", f"Read(/{HOME.as_posix()}/ntfy-topic.txt)"]
 # Only in the phone chat, and only after the user approves that one message. Gmail's reply and forward stay off: they don't show who gets the message.
-SENDS = [g + "send_message" for g in GMAILS] + [SLACK + "send_message"]
+WHATSAPP = "mcp__whatsapp__"  # our own tools, see whatsapp_tools
+SENDS = [g + "send_message" for g in GMAILS] + [SLACK + "send_message", WHATSAPP + "send_message"]
 SHEETS = "mcp__claude_ai_Google_Sheets__"
 CHAT_SHEETS = ("get_values", "append_values", "update_values")
 SHEETS_TOOLS = ("get_values", "append_values", "update_values", "update_formulas", "update_spreadsheet", "batch_clear_values",
@@ -414,17 +417,68 @@ def slack_names(call):
     write("slack-names.json", json.dumps(names))
 
 
+def whatsapp(**request):
+    """Ask the WhatsApp reader to find chats, name one, or send a message. Raises ValueError with the reason if it can't."""
+    try:
+        with socket.socket(socket.AF_UNIX) as reader:
+            reader.settimeout(70)
+            reader.connect("/run/whatsapp-reader/send.sock")
+            reader.sendall(json.dumps(request).encode() + b"\n")
+            reply = json.loads(reader.makefile().readline())
+    except (OSError, ValueError) as error:
+        raise ValueError(f"The WhatsApp reader didn't answer ({error}).")
+    if reply.get("error"):
+        raise ValueError(reply["error"])
+    return reply
+
+
+def whatsapp_tools(lines):
+    """A small MCP server that gives the phone chat its WhatsApp tools. The check in main() puts each message to the user first."""
+    text = {"type": "string"}
+    tools = [{"name": "find_chat", "description": "Finds WhatsApp chats you can write to, by part of a name. Returns their IDs.",
+              "inputSchema": {"type": "object", "properties": {"name": text}, "required": ["name"]}},
+             {"name": "send_message", "description": "Sends a WhatsApp text message as the user, after they approve it. Take chat_id from find_chat.",
+              "inputSchema": {"type": "object", "properties": {"chat_id": text, "message": text}, "required": ["chat_id", "message"]}}]
+    for line in lines:
+        call = json.loads(line)
+        if "id" not in call:
+            continue
+        reply, method, params = {}, call["method"], call.get("params", {})
+        if method == "initialize":
+            reply = {"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "whatsapp", "version": "1"}}
+        elif method == "tools/list":
+            reply = {"tools": tools}
+        elif method == "tools/call":
+            args = params["arguments"]
+            try:
+                if params["name"] == "send_message":
+                    said = "Sent to " + whatsapp(id=args["chat_id"], text=args["message"])["chats"][0]["name"]
+                else:
+                    said = "\n".join(f"{c['id']}: {c['name']}" for c in whatsapp(find=args["name"])["chats"] or []) or "No chat found."
+                reply = {"content": [{"type": "text", "text": said}]}
+            except ValueError as error:
+                # A send that timed out may still have gone out.
+                said = f"{error} If this was a send, it may have gone out anyway: ask the user to check WhatsApp before trying again."
+                reply = {"content": [{"type": "text", "text": said}], "isError": True}
+        print(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": reply}), flush=True)
+
+
 def approval(tool, args):
     """The question to put to the user before a message goes out. Raises ValueError if they couldn't see from it what would be sent and to whom."""
-    fields = {"channel_id", "message", "thread_ts"} if tool.startswith(SLACK) else {"to", "cc", "subject", "body", "replyThreadId", "replyToMessageId"}
+    fields = {"channel_id", "message", "thread_ts"} if tool.startswith(SLACK) else {"chat_id", "message"} if tool.startswith(WHATSAPP) else {
+        "to", "cc", "subject", "body", "replyThreadId", "replyToMessageId"}
     if set(args) - fields:
         raise ValueError("Only use these fields: " + ", ".join(sorted(fields)))
+    if tool.startswith((SLACK, WHATSAPP)) and not str(args.get("message", "")).strip():
+        raise ValueError("The message is empty.")
+    if tool.startswith(WHATSAPP):
+        if not args.get("chat_id"):
+            raise ValueError("Give the chat_id from find_chat.")
+        return f"Send this on WhatsApp to {whatsapp(id=args['chat_id'])['chats'][0]['name']}?"
     if tool.startswith(SLACK):
         name = json.loads(read("slack-names.json", "{}")).get(args.get("channel_id"))
         if not name:
             raise ValueError("List the channel first with slack_list_user_channels, including types im and mpim for people, and use the ID it gives.")
-        if not str(args.get("message", "")).strip():
-            raise ValueError("The message is empty.")
         return f"Send this on Slack to {name}{', in a thread' * bool(args.get('thread_ts'))}?"
     to, cc = args.get("to"), args.get("cc") or []
     if not (to and all(isinstance(people, list) and all(isinstance(p, str) and "@" in p for p in people) for people in (to, cc))):
@@ -441,7 +495,7 @@ def chat_guard(call):
     if tool == "Read":
         inside = Path(call["tool_input"]["file_path"]).resolve().is_relative_to((HOME / "chats").resolve())
         return None if inside else "You can only read files in this folder."
-    if tool in ("ToolSearch", *(t for t in ALLOWED if not t.endswith("_event"))):
+    if tool in ("ToolSearch", WHATSAPP + "find_chat", *(t for t in ALLOWED if not t.endswith("_event"))):
         return None
     if tool.startswith((SHEETS, CALENDAR)) and tool in [*ALLOWED, *(SHEETS + t for t in CHAT_SHEETS)]:
         return guard(call, chat=True)
@@ -451,7 +505,7 @@ def chat_guard(call):
 def limits(*sheets_tools, writes=True, chat=False):
     """The options that decide what Claude can do in a session."""
     held_back = [] if writes else [t for t in ALLOWED if t.endswith(("create_draft", "send_message_draft", "create_event", "update_event"))]
-    allowed = [t for t in ALLOWED if t not in held_back] + [SHEETS + t for t in sheets_tools]
+    allowed = [t for t in ALLOWED if t not in held_back] + [SHEETS + t for t in sheets_tools] + [WHATSAPP + "find_chat"] * chat
     denied = [t for t in DENIED if not (chat and t in SENDS)] + held_back + [SHEETS + t for t in SHEETS_TOOLS if t not in sheets_tools]
     # Only exit code 2 blocks a call, so turn any other failure of the check into that.
     check = f"python3 {HOME.as_posix()}/harmony.py guard{' chat' * chat} || exit 2"
@@ -576,7 +630,9 @@ def chat():
     os.execvpe("claude", [
         "claude", "--remote-control", "Harmony", "--model", MODEL, *limits(*CHAT_SHEETS, chat=True),
         # This mode can ask the user, which sending needs. chat_guard refuses everything else that would lead to a question.
-        "--permission-mode", "default", "--append-system-prompt", template("chat-instructions.md")], os.environ | WAIT)
+        "--permission-mode", "default",
+        "--mcp-config", json.dumps({"mcpServers": {"whatsapp": {"command": "python3", "args": [f"{HOME.as_posix()}/harmony.py", "whatsapp"]}}}),
+        "--append-system-prompt", template("chat-instructions.md")], os.environ | WAIT)
 
 
 def deliver(brief):
@@ -649,6 +705,8 @@ def ping(title, message):
 
 def main(args):
     os.umask(0o077)
+    if args == ["whatsapp"]:
+        return whatsapp_tools(sys.stdin)
     if args == ["slack-names"]:
         return slack_names(json.load(sys.stdin))
     if args[:1] == ["guard"]:

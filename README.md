@@ -1,6 +1,6 @@
 # Harmony
 
-A personal assistant that runs [Claude Code](https://claude.com/claude-code) on a schedule on a small Linux server. It reads your email, calendars, Slack, WhatsApp, GitHub and, if you want, Discord notifications, and writes short briefs at set times. It keeps your calendar and to-do list up to date, and can save email and Slack drafts. It only sends an email or Slack message from the phone chat, after you approve that exact message. Briefs never send.
+A personal assistant that runs [Claude Code](https://claude.com/claude-code) on a schedule on a small Linux server. It reads your email, calendars, Slack, WhatsApp, GitHub and, if you want, Discord notifications, and writes short briefs at set times. It keeps your calendar and to-do list up to date, and can save email and Slack drafts. It only sends an email, Slack or WhatsApp message from the phone chat, after you approve that exact message. Briefs never send.
 
 - **Briefs:** a morning brief, check-ins through the day, an evening wrap-up and an end of day digest. The times are in `SLOTS` in `brief/harmony.py`.
 - **Phone chat:** briefs appear in a Claude Remote Control chat, where you can ask about them.
@@ -13,7 +13,7 @@ A personal assistant that runs [Claude Code](https://claude.com/claude-code) on 
 | Folder | What it does |
 |---|---|
 | `brief/` | The scheduler, the instructions Claude gets, and the systemd units |
-| `whatsapp-reader/` | Saves your DMs and chosen WhatsApp groups to a text file. It never sends messages or marks them read. Harmony tells you about new groups and asks whether to read them. |
+| `whatsapp-reader/` | Saves your DMs and chosen WhatsApp groups to a text file. It never marks messages read, and only sends what you approve in the phone chat. Harmony tells you about new groups and asks whether to read them. |
 | `discord-reader/` | Optional. Runs the Discord app on a virtual screen and saves the notifications it shows. |
 | `todo-skill/` | A Claude skill, so any Claude chat can add to the to-do list |
 | `config.example/` | An example of the private config |

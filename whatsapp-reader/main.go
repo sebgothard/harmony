@@ -1,4 +1,5 @@
-// whatsapp-reader saves WhatsApp DMs and messages from chosen groups to a text file. It never sends messages or marks them read.
+// whatsapp-reader saves WhatsApp DMs and messages from chosen groups to a text file. It never marks them read.
+// It only sends what Harmony's phone chat passes on, after the user approved that message.
 package main
 
 import (
@@ -14,10 +15,12 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 func main() {
@@ -202,6 +205,24 @@ func run(ctx context.Context, dir string) error {
 		return err
 	}
 	defer c.Disconnect()
+	if folder := os.Getenv("RUNTIME_DIRECTORY"); folder != "" { // set by systemd
+		s := &sender{r: r, contacts: func(ctx context.Context) (map[types.JID]string, error) {
+			all, err := c.Store.Contacts.GetAllContacts(ctx)
+			saved := map[types.JID]string{}
+			for jid, info := range all {
+				if jid.Server == types.DefaultUserServer && info.FullName != "" {
+					saved[jid] = info.FullName
+				}
+			}
+			return saved, err
+		}, send: func(ctx context.Context, to types.JID, text string) (string, time.Time, error) {
+			sent, err := c.SendMessage(ctx, to, &waE2E.Message{Conversation: proto.String(text)})
+			return sent.ID, sent.Timestamp, err
+		}}
+		if err := s.listen(ctx, filepath.Join(folder, "send.sock")); err != nil {
+			return err
+		}
+	}
 	next := time.After(20 * time.Second) // first export soon after starting, then every 5 minutes
 	var checked time.Time
 	for {

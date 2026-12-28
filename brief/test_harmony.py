@@ -241,13 +241,15 @@ class HarmonyTest(unittest.TestCase):
         args = started.call_args.args[1]
         self.assertEqual(args[args.index("--permission-mode") + 1], "default")
         denied = args[args.index("--disallowedTools") + 1].split(",")
-        self.assertEqual(set(harmony.DENIED) - set(denied), set(harmony.SENDS))
+        self.assertEqual(set(harmony.DENIED) - set(denied), set(harmony.SENDS) - {"mcp__whatsapp__send_message"})
+        self.assertEqual(json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["whatsapp"]["args"][1:], ["whatsapp"])
         self.assertFalse(set(args[args.index("--allowedTools") + 1].split(",")) & set(harmony.SENDS))
         self.assertIn(harmony.SHEETS + "update_spreadsheet", denied)
         self.assertIn("guard chat || exit 2", args[args.index("--settings") + 1])
         self.assertEqual(json.loads(args[args.index("--settings") + 1])["hooks"]["PreToolUse"][0]["matcher"], ".*")
         briefs = harmony.limits("get_values", "append_values")
-        self.assertLessEqual(set(harmony.SENDS), set(briefs[briefs.index("--disallowedTools") + 1].split(",")))
+        self.assertNotIn("whatsapp", str(briefs))  # briefs don't even have these tools
+        self.assertLessEqual(set(harmony.SENDS) - {"mcp__whatsapp__send_message"}, set(briefs[briefs.index("--disallowedTools") + 1].split(",")))
 
     def decide(self, tool, args):
         """What the chat's check says about a call: "ask: <question>", "no: <reason>" or "yes"."""
@@ -264,7 +266,7 @@ class HarmonyTest(unittest.TestCase):
         return f"{answer['permissionDecision']}: {answer['permissionDecisionReason']}"
 
     def test_sending_asks_and_names_the_recipient(self):
-        gmail, work, slack = harmony.SENDS
+        gmail, work, slack, _ = harmony.SENDS
         mail = {"to": ["al@example.com"], "subject": "Hi", "body": "Text"}
         self.assertEqual(self.decide(gmail, mail), "ask: Send this email from personal Gmail to al@example.com?")
         self.assertEqual(self.decide(work, mail | {"cc": ["bo@example.com"], "replyThreadId": "t"}),
@@ -283,6 +285,35 @@ class HarmonyTest(unittest.TestCase):
         self.assertEqual(self.decide(slack, message | {"channel_id": "C1", "thread_ts": "1.2"}), "ask: Send this on Slack to #general, in a thread?")
         for bad in (message | {"channel_id": "U1"}, message | {"message": ""}, message | {"draft_id": "d"}):
             self.assertTrue(self.decide(slack, bad).startswith("no: "), bad)
+
+    def test_whatsapp_asks_and_passes_on_what_was_approved(self):
+        asked = []
+        def reader(**request):
+            asked.append(request)
+            if request.get("id") == "stranger":
+                raise ValueError("not one of the chats")
+            return {"chats": [{"id": "447@s.whatsapp.net", "name": "Al (+447)"}], "sent": "text" in request}
+        with mock.patch.object(harmony, "whatsapp", side_effect=reader):
+            send, args = "mcp__whatsapp__send_message", {"chat_id": "447@s.whatsapp.net", "message": "Hi"}
+            self.assertEqual(self.decide(send, args), "ask: Send this on WhatsApp to Al (+447)?")
+            self.assertEqual(asked, [{"id": "447@s.whatsapp.net"}])  # asking never carries the text, so it can't send
+            for bad in (args | {"chat_id": "stranger"}, args | {"chat_id": ""}, args | {"message": " "}, args | {"x": 1}, {}):
+                self.assertTrue(self.decide(send, bad).startswith("no: "), bad)
+            self.assertEqual(self.decide("mcp__whatsapp__find_chat", {"name": "al"}), "yes")
+            calls = [{"method": "initialize", "params": {"protocolVersion": "1"}}, {"method": "tools/list"},
+                     {"method": "tools/call", "params": {"name": "find_chat", "arguments": {"name": "al"}}},
+                     {"method": "tools/call", "params": {"name": "send_message", "arguments": args}},
+                     {"method": "tools/call", "params": {"name": "send_message", "arguments": args | {"chat_id": "stranger"}}}]
+            lines = [json.dumps(c | {"id": i}) for i, c in enumerate(calls)] + ['{"method": "notifications/initialized"}']
+            with mock.patch.object(sys, "stdout", io.StringIO()) as out:
+                harmony.whatsapp_tools(lines)
+        replies = [json.loads(line)["result"] for line in out.getvalue().splitlines()]
+        self.assertEqual(len(replies), 5)
+        self.assertEqual({t["name"] for t in replies[1]["tools"]}, {"find_chat", "send_message"})
+        self.assertEqual(replies[2]["content"][0]["text"], "447@s.whatsapp.net: Al (+447)")
+        self.assertEqual(replies[3]["content"][0]["text"], "Sent to Al (+447)")
+        self.assertTrue(replies[4]["isError"])
+        self.assertEqual(asked[-2], {"id": "447@s.whatsapp.net", "text": "Hi"})
 
     def test_chat_never_asks_about_anything_else(self):
         chats = self.home / "chats"
