@@ -6,6 +6,8 @@ A personal assistant that runs [Claude Code](https://claude.com/claude-code) on 
 - **Phone chat:** briefs appear in a Claude Remote Control chat, where you can ask about them.
 - **Calendar:** flights, bookings and deadlines from your messages go into the calendars you choose, with clashes noted. It can't invite people or delete events.
 - **Notifications:** a ping through [ntfy](https://ntfy.sh) when a brief is ready. It never contains anything from the brief.
+- **Promises:** what you owe people and what they owe you, picked out of your messages, with where each one came from.
+- **Time planning:** suggests time for revision and deadlines around your calendar, and adds it once you agree.
 - **Priorities:** every 20 minutes from 7:00 to 22:00, the most important things to do next are written to a Google Sheet, next to a to-do list.
 
 ## What's here
@@ -32,12 +34,14 @@ The server keeps its own copy, so send it only when it changes. Tokens, the ntfy
 You need an Ubuntu server, a paid Claude plan, and Gmail, Google Calendar, Slack and Google Sheets connected in Claude.
 
 1. Copy `config.example/` to `config/` and fill it in. `bash brief/connector-check.sh`, run on the server as `harmony` once Claude is logged in, lists your connector names.
-2. Make a Google Sheet with three tabs and put its ID in `config.json`. `Tasks` has the columns Topic, Task, Done and Added. `Priorities` is filled in by Harmony. `Notes` has the columns Date, Kind and Text, and records what you tell Harmony in the phone chat. Format all tabs as plain text.
+2. Make a Google Sheet with four tabs and put its ID in `config.json`. `Tasks` has the columns Topic, Task, Done and Added. `Priorities` is filled in by Harmony. `Notes` has the columns Date, Kind and Text, and records what you tell Harmony in the phone chat. `Promises` has the columns Who, What, Owed by, Due, Source, Added and Done. Format all tabs as plain text.
 3. On the server, run `brief/install-claude.sh`, then `sudo -iu harmony claude` to log in.
 4. Set up the WhatsApp reader (below). The brief's timer needs its output file.
 5. Copy `brief/` and `config/` to the server and run `brief/install-harmony.sh config`. For later updates, leave out `config` unless it changed.
 6. As the `harmony` user, run `python3 harmony.py github <name>` for each GitHub source, with a read-only fine-grained token, and `python3 harmony.py ping` for notifications.
 7. Start it: `sudo systemctl enable --now harmony.timer harmony-chat`.
+
+The phone chat continues the same conversation after a restart, so it keeps its link and place in the app. To start a new one: `sudo -u harmony touch /home/harmony/chats/start-new-chat`, then `sudo systemctl restart harmony-chat`. To list it under a project instead of "No folder", give its folder that project's address (this is Claude's own behaviour and may change): `sudo -iu harmony git init -q chats`, then `sudo -iu harmony git -C chats remote add origin https://github.com/<you>/<repo>.git`. Nothing in it is ever committed or pushed.
 
 When you travel: `sudo -iu harmony python3 harmony.py tz Europe/Paris`.
 

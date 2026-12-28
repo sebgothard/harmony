@@ -95,7 +95,7 @@ DENIED = [g + t for g in GMAILS for t in (
 WHATSAPP = "mcp__whatsapp__"  # our own tools, see whatsapp_tools
 SENDS = [g + "send_message" for g in GMAILS] + [SLACK + "send_message", WHATSAPP + "send_message"]
 SHEETS = "mcp__claude_ai_Google_Sheets__"
-CHAT_SHEETS = ("get_values", "append_values", "update_values")
+SHEETS_USED = ("get_values", "append_values", "update_values")
 SHEETS_TOOLS = ("get_values", "append_values", "update_values", "update_formulas", "update_spreadsheet", "batch_clear_values",
                 "insert_dimension", "copy_sheet_to_another_spreadsheet", "get_spreadsheet")
 SHEET = CONFIG["sheet"]  # behind both phone widgets
@@ -401,13 +401,23 @@ def guard(call, chat=False):
         if kind != "note" and text not in groups_in("whatsapp-groups.txt") | groups_in("whatsapp-follow.txt"):
             return "That isn't a group ID from whatsapp-groups.md."
         return remember(kind, text, date)
+    if tool == "append_values" and place == "Promises!A:G":
+        date = r"\d{4}-\d\d-\d\d"
+        good = all(len(r) == 7 and r[0].strip() and r[1].strip() and r[2] in ("me", "them") and re.fullmatch(f"({date})?", r[3])
+                   and r[4].strip() and re.fullmatch(date, r[5]) and not r[6] for r in rows)
+        return None if good else "Each promise needs 7 cells: who, what, me or them, due date or empty, source, today's date, empty. Dates like 2026-12-27."
+    if tool == "update_values" and re.fullmatch(r"Promises!G([2-9]|[1-9]\d+)", place):
+        # A brief can only say what it saw, so the user can tell a guess from their own yes.
+        if len(rows) == 1 and len(rows[0]) == 1 and (rows[0][0] in ("yes", "") if chat else re.fullmatch(r"seems done: .+", rows[0][0])):
+            return None
+        return 'Done can only be "yes" or empty.' if chat else 'Done can only be "seems done: " and what shows it.'
     if tool == "append_values":
         return None if place == "Tasks!A:D" and all(len(r) == 4 for r in rows) else "Append to Tasks!A:D, with 4 cells in each row."
-    if tool == "update_values" and re.fullmatch(r"Tasks!C([2-9]|[1-9]\d+)", place):
+    if chat and tool == "update_values" and re.fullmatch(r"Tasks!C([2-9]|[1-9]\d+)", place):
         return None if rows in ([["yes"]], [[""]]) else 'Done can only be "yes" or empty.'
     if tool == "update_values" and place == "Priorities!A1:D8":
         return None if len(rows) == 8 and all(len(r) == 4 for r in rows) else "Priorities needs exactly 8 rows of 4 cells. Fill unused cells with empty text."
-    return "Only adding tasks, marking them done and updating the priorities are allowed."
+    return "Only adding tasks and promises, marking them done and updating the priorities are allowed."
 
 
 def slack_names(call):
@@ -497,7 +507,7 @@ def chat_guard(call):
         return None if inside else "You can only read files in this folder."
     if tool in ("ToolSearch", WHATSAPP + "find_chat", *(t for t in ALLOWED if not t.endswith("_event"))):
         return None
-    if tool.startswith((SHEETS, CALENDAR)) and tool in [*ALLOWED, *(SHEETS + t for t in CHAT_SHEETS)]:
+    if tool.startswith((SHEETS, CALENDAR)) and tool in [*ALLOWED, *(SHEETS + t for t in SHEETS_USED)]:
         return guard(call, chat=True)
     return "That tool is off."
 
@@ -522,7 +532,7 @@ def limits(*sheets_tools, writes=True, chat=False):
 
 def ask_claude(prompt, options=None, model=MODEL, minutes=10):
     """Return (reply, connectors that didn't load). Raises RuntimeError if the run failed."""
-    command = ["claude", "-p", "--model", model, *(options or limits("get_values", "append_values")), "--permission-prompts", "none",
+    command = ["claude", "-p", "--model", model, *(options or limits(*SHEETS_USED)), "--permission-prompts", "none",
                "--no-session-persistence", "--max-turns", "60", "--output-format", "stream-json", "--verbose"]
     try:
         done = subprocess.run(command, input=prompt, capture_output=True, encoding="utf-8", env=os.environ | WAIT,
@@ -626,13 +636,22 @@ def news(started_with):
 def chat():
     """Become the Claude session that the phone connects to. It has the same limits as the briefs."""
     os.chdir(HOME / "chats")
-    (HOME / "chats/new-instructions.md").unlink(missing_ok=True)
+    # Continuing the last conversation keeps its link, name and place in the app. Briefs don't save theirs, so the last one is the chat's.
+    old = HOME / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(HOME / "chats"))
+    start_new = HOME / "chats/start-new-chat"
+    go_on = [] if start_new.exists() or not any(old.glob("*.jsonl")) else ["--continue"]
+    start_new.unlink(missing_ok=True)
+    if not go_on:
+        (HOME / "chats/new-instructions.md").unlink(missing_ok=True)
     os.execvpe("claude", [
-        "claude", "--remote-control", "Harmony", "--model", MODEL, *limits(*CHAT_SHEETS, chat=True),
+        "claude", *go_on, "--remote-control", "harmony", "--model", MODEL, *limits(*SHEETS_USED, chat=True),
         # This mode can ask the user, which sending needs. chat_guard refuses everything else that would lead to a question.
         "--permission-mode", "default",
         "--mcp-config", json.dumps({"mcpServers": {"whatsapp": {"command": "python3", "args": [f"{HOME.as_posix()}/harmony.py", "whatsapp"]}}}),
         "--append-system-prompt", template("chat-instructions.md")], os.environ | WAIT)
+
+
+LINE = "New brief: read latest-brief.md and show it."
 
 
 def deliver(brief):
@@ -642,28 +661,33 @@ def deliver(brief):
     def tmux(command, *args):
         return subprocess.run(["tmux", "-S", str(HOME / "chat.sock"), command, "-t", "harmony", *args], capture_output=True, text=True, encoding="utf-8")
 
-    def ready(text=""):
+    def screen():
+        return tmux("capture-pane", "-p").stdout
+
+    def ready(screen, text=""):
         # The input box is the ❯ under a full line. While a question about sending is open, Enter could answer it.
-        screen = tmux("capture-pane", "-p").stdout
         return bool(re.search(rf"^─+\n❯\s*{re.escape(text)}", screen, re.M)) and not re.search(r"^\s*(❯\s*)?\d\. (Yes|No)\b", screen, re.M)
 
-    line = "New brief: read latest-brief.md and show it."
     for attempt in range(30):
-        if ready():
+        now = screen()
+        if "Previous session is unavailable" in now:  # the phone can't reach this chat any more
+            write("chats/start-new-chat", "")
+            tmux("kill-session")  # the service starts it again
+        elif ready(now):
             break
         time.sleep(5)
     else:
         return False
-    tmux("send-keys", "-l", line)
+    tmux("send-keys", "-l", LINE)
     time.sleep(1)
-    if not ready(line):
+    if not ready(screen(), LINE):
         tmux("send-keys", "C-u")
         return False
     return tmux("send-keys", "Enter").returncode == 0
 
 
 def chat_link():
-    """The address of the running phone chat. It changes each time the chat restarts."""
+    """The address of the running phone chat. It changes when a new chat starts."""
     # Claude Code keeps this file for itself, so an update could change it. Then the link is the list of chats.
     try:
         files = sorted((HOME / ".claude/sessions").glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)

@@ -251,6 +251,30 @@ class HarmonyTest(unittest.TestCase):
         self.assertNotIn("whatsapp", str(briefs))  # briefs don't even have these tools
         self.assertLessEqual(set(harmony.SENDS) - {"mcp__whatsapp__send_message"}, set(briefs[briefs.index("--disallowedTools") + 1].split(",")))
 
+    def test_restarted_chat_goes_on_unless_its_link_is_gone(self):
+        def options():
+            with mock.patch.object(harmony.os, "chdir"), mock.patch.object(harmony.os, "execvpe") as started:
+                harmony.chat()
+            return started.call_args.args[1]
+        harmony.write("chats/new-instructions.md", "x")
+        self.assertNotIn("--continue", options())
+        self.assertEqual(harmony.read("chats/new-instructions.md"), "")
+        harmony.write(".claude/projects/" + harmony.re.sub(r"[^A-Za-z0-9]", "-", str(self.home / "chats")) + "/a.jsonl", "{}")
+        harmony.write("chats/new-instructions.md", "x")
+        self.assertIn("--continue", options())
+        self.assertEqual(harmony.read("chats/new-instructions.md"), "x")  # the old conversation has read it, so it must stay current
+        screens, box = ["Previous session is unavailable\n───\n❯ ", ""], "───\n❯ "
+        def tmux(args, **_):
+            out = (screens.pop(0) if screens else box + harmony.LINE * ("typed" in done)) if "capture-pane" in args else ""
+            done.extend(["killed"] * ("kill-session" in args) + ["typed"] * ("-l" in args))
+            return mock.Mock(stdout=out, returncode=0)
+        done = []
+        with mock.patch.object(harmony.subprocess, "run", side_effect=tmux), mock.patch.object(harmony.time, "sleep"):
+            self.assertTrue(harmony.deliver("Brief"))
+        self.assertEqual(done, ["killed", "typed"])
+        self.assertNotIn("--continue", options())
+        self.assertIn("--continue", options())  # only once
+
     def decide(self, tool, args):
         """What the chat's check says about a call: "ask: <question>", "no: <reason>" or "yes"."""
         call, out, err = io.StringIO(json.dumps({"tool_name": tool, "tool_input": args})), io.StringIO(), io.StringIO()
@@ -350,8 +374,19 @@ class HarmonyTest(unittest.TestCase):
         self.assertIsNone(harmony.news(start))
 
     def test_guard_keeps_to_the_harmony_sheet(self):
-        def blocked(tool, place="", values=None, sheet=harmony.SHEET):
-            return harmony.guard({"tool_name": harmony.SHEETS + tool, "tool_input": {"spreadsheetId": sheet, "range": place, "values": values}})
+        def blocked(tool, place="", values=None, sheet=harmony.SHEET, chat=True):
+            return harmony.guard({"tool_name": harmony.SHEETS + tool, "tool_input": {"spreadsheetId": sheet, "range": place, "values": values}}, chat)
+        self.assertTrue(blocked("update_values", "Tasks!C12", [["yes"]], chat=False))
+        promise = ["Al", "send the drawings", "them", "2027-01-05", "WhatsApp, Team, 3 Dec", "2026-12-27", ""]
+        for chat, done, not_done in ((True, ("yes", ""), ("seems done: x", "no")), (False, ("seems done: sent 4 Jan",), ("yes", "", "seems done: "))):
+            self.assertIsNone(blocked("append_values", "Promises!A:G", [promise, promise[:3] + [""] + promise[4:]], chat=chat))
+            for cell, bad in ((0, " "), (1, ""), (2, "Al"), (3, "Friday"), (4, ""), (5, ""), (6, "yes"), (1, "=A1")):
+                self.assertTrue(blocked("append_values", "Promises!A:G", [promise[:cell] + [bad] + promise[cell + 1:]], chat=chat), bad)
+            for text in done:
+                self.assertIsNone(blocked("update_values", "Promises!G5", [[text]], chat=chat), text)
+            for place, value in (*(("Promises!G5", [[text]]) for text in not_done), ("Promises!G1", [["yes"]]), ("Promises!B5", [["yes"]]),
+                                 ("Promises!G5:G9", [["seems done: x"]]), ("Promises!G5", [["yes", "yes"]]), ("Promises!G5", [])):
+                self.assertTrue(blocked("update_values", place, value, chat=chat), (place, value))
         full = [["a", "b", "c", "d"]] * 8
         for call in (("get_values", "Tasks!A2:C"), ("append_values", "Tasks!A:D", [["Uni", "x", "", "2026-12-27"]]),
                      ("update_values", "Tasks!C12", [["yes"]]), ("update_values", "Priorities!A1:D8", full)):
