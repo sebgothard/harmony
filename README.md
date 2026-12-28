@@ -3,9 +3,10 @@
 A personal assistant that runs [Claude Code](https://claude.com/claude-code) on a schedule on a small Linux server. It reads your email, calendars, Slack, WhatsApp, GitHub and, if you want, Discord notifications, and writes short briefs at set times. It keeps your calendar and to-do list up to date, and can save email and Slack drafts. It only sends an email, Slack or WhatsApp message from the phone chat, after you approve that exact message. Briefs never send.
 
 - **Briefs:** a morning brief, check-ins through the day, an evening wrap-up and an end of day digest. The times are in `SLOTS` in `brief/harmony.py`.
+- **Weekly review:** on Sunday evening, the week ahead, what is stuck, and corrections worth keeping. Say which to keep in the chat, and they become rules for every brief.
 - **Phone chat:** briefs appear in a Claude Remote Control chat, where you can ask about them.
 - **Calendar:** flights, bookings and deadlines from your messages go into the calendars you choose, with clashes noted. The phone chat can also delete events from those calendars when you ask. It can't invite people.
-- **Notifications:** a ping through [ntfy](https://ntfy.sh) when a brief is ready. It never contains anything from the brief.
+- **Notifications:** a ping through [ntfy](https://ntfy.sh) when a brief is ready. It never contains anything from the brief. If the server goes quiet for 3 hours, you get an alarm. That works even when the server is down, because ntfy holds the message and Harmony keeps putting it off. If you stop Harmony on purpose, the alarm comes once.
 - **Promises:** what you owe people and what they owe you, picked out of your messages, with where each one came from.
 - **Looking things up:** finds the right place, address and opening times online, and puts a map link in the event.
 - **Calendar links:** tasks and promises with a deadline get a calendar event, and link to it.

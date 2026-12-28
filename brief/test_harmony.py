@@ -52,6 +52,10 @@ class HarmonyTest(unittest.TestCase):
                 self.assertEqual(harmony.due(datetime(2026, 12, 28, *hhmm, tzinfo=tz)), kind)
         self.assertIsNone(harmony.due(datetime(2026, 12, 27, 7, 30, tzinfo=LON)))  # Sunday
         self.assertEqual(harmony.due(datetime(2026, 12, 27, 20, 30, tzinfo=LON)), "digest")
+        self.assertEqual(harmony.due(datetime(2027, 1, 3, 18, 30, tzinfo=LON)), "review")  # Sundays only, in place of the wrap-up
+        self.assertEqual(harmony.due(datetime(2027, 1, 2, 18, 30, tzinfo=LON)), "wrap-up")
+        self.assertEqual(harmony.next_run(datetime(2027, 1, 2, 20, 30, tzinfo=LON)), "review at Sunday 18:30")
+        self.assertLessEqual({kind for _, kind, _ in harmony.SLOTS}, set(harmony.TASKS))
         self.assertEqual(harmony.next_run(MONDAY), "wrap-up at Monday 18:30")
         self.assertEqual(harmony.next_run(datetime(2027, 1, 1, 20, 30, tzinfo=LON)), "wrap-up at Saturday 18:30")
 
@@ -571,6 +575,52 @@ class HarmonyTest(unittest.TestCase):
             server.return_value.getresponse.return_value.status = 429
             with self.assertRaises(SystemExit):  # shows as a failed run in the system log
                 harmony.main(["digest"])
+
+    def test_alarm_is_put_off_every_hour_and_never_rings_at_night(self):
+        with mock.patch.object(harmony, "ping", return_value=True) as ping:
+            for hour, rings in ((9, "28 12:12"), (18, "28 21:12"), (19, "29 07:00"), (23, "29 07:00"), (2, "28 07:00"), (4, "28 07:12")):
+                harmony.still_alive(MONDAY.replace(hour=hour, minute=12))
+                at = datetime.fromtimestamp(int(ping.call_args.kwargs["delay"]), MPM)
+                self.assertEqual(f"{at:%d %H:%M}", rings)
+        harmony.write("timezone.txt", "Africa/Maputo")
+        with mock.patch.object(harmony, "datetime", wraps=datetime) as clock, mock.patch.object(harmony, "still_alive") as alive, \
+                mock.patch.object(harmony, "run", return_value=None), mock.patch.object(harmony, "priorities"):
+            for hour in range(24):
+                for minute in range(0, 60, 5):
+                    clock.now.return_value = MONDAY.replace(hour=hour, minute=minute)
+                    harmony.main([])
+            self.assertEqual(alive.call_count, 24)
+            clock.now.return_value = MONDAY.replace(minute=10)
+            with mock.patch.object(harmony, "messages", side_effect=ValueError), self.assertRaises(ValueError):
+                harmony.main([])
+            self.assertEqual(alive.call_count, 24)  # a crash isn't a sign of life
+        harmony.write("ntfy-topic.txt", "topic")
+        with mock.patch.object(harmony.http.client, "HTTPSConnection") as server:
+            server.return_value.getresponse.return_value.status = 200
+            self.assertTrue(harmony.still_alive(MONDAY))
+            body = json.loads(server.return_value.request.call_args.args[2])
+        self.assertEqual((body["sequence_id"], body["topic"]), ("gone-quiet", "topic"))  # the same ID replaces the waiting one
+
+    def test_rules_last_and_only_come_from_the_chat(self):
+        harmony.write("instructions.md", "{about}")
+        def save(kind, text, chat=True):
+            return harmony.guard({"tool_name": harmony.SHEETS + "append_values", "tool_input": {
+                "spreadsheetId": harmony.SHEET, "range": "Notes!A:C", "values": [["2026-12-28", kind, text]]}}, chat)
+        prompt = lambda kind="digest": harmony.build_prompt(kind, MONDAY, "x", MONDAY)[0]
+        self.assertTrue(save("rule", "Never list trains", chat=False))
+        for bad in ("x" * 301, "two\nlines", " "):
+            self.assertTrue(save("rule", bad))
+        self.assertIsNone(save("rule", "Never list trains"))
+        self.assertIsNone(save("rule", "Never list trains"))
+        self.assertEqual(prompt().count("- Never list trains\n"), 1)
+        self.assertTrue(save("drop rule", "Never list boats"))
+        self.assertIsNone(save("drop rule", "Never list trains"))
+        self.assertNotIn("Never list trains", prompt())
+        for name in ("2026-12-20-2025-digest", "2026-12-27-2025-digest", "2026-12-27-0725-morning"):
+            harmony.write(f"briefs/{name}.md", f"text of {name}")
+        self.assertIn("text of 2026-12-27-2025-digest", prompt("review"))
+        for other in (prompt(), prompt("review").replace("2026-12-27-2025-digest", "")):
+            self.assertNotRegex(other, "text of 2026")
 
     def test_timezone_command_rejects_typos(self):
         harmony.main(["tz", "Africa/Maputo"])
