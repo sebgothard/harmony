@@ -99,6 +99,7 @@ SHEETS_USED = ("get_values", "append_values", "update_values")
 SHEETS_TOOLS = ("get_values", "append_values", "update_values", "update_formulas", "update_spreadsheet", "batch_clear_values",
                 "insert_dimension", "copy_sheet_to_another_spreadsheet", "get_spreadsheet")
 SHEET = CONFIG["sheet"]  # behind both phone widgets
+DELETE = CALENDAR + "delete_event"  # only for the phone chat: a brief acts on what other people write
 CALENDARS = CONFIG["calendars"]  # the only ones Harmony may write to
 # No guests, attachments or video links: those would reach other people.
 EVENT_FIELDS = {"calendarId", "eventId", "summary", "description", "location", "startTime", "endTime", "timeZone", "allDay", "availability",
@@ -368,22 +369,46 @@ Task: {TASKS[kind]}
     return prompt, problems + [github_problem] * bool(github_problem)
 
 
-def calendar_guard(tool, args):
+def calendar_guard(tool, args, chat):
     if args.get("calendarId") not in CALENDARS.values():
         return "Give the calendarId of one of these calendars: " + ", ".join(CALENDARS.values())
     if extra := set(args) - EVENT_FIELDS:
         return "Not allowed: " + ", ".join(sorted(extra))
     if args.get("visibility") == "public":
         return "Events can't be public."
-    if tool == "update_event" and args.get("notificationLevel") != "NONE":
+    if tool in ("update_event", "delete_event") and args.get("notificationLevel") != "NONE":
         return "Set notificationLevel to NONE, so that nobody gets an email."
+    if chat and tool == "delete_event":
+        return None
     return None if tool in ("create_event", "update_event") else "Only adding and updating events are allowed."
+
+
+DATE = r"\d{4}-\d\d-\d\d"
+# Google gives the first address when it lists events, and the second when one was just added or changed.
+EVENT_LINK = r"https://(?:www|calendar)\.google\.com/calendar/event\?eid=([\w-]+)"
+
+
+def event_links(call):
+    """Remember the links of the events that the calendar just gave, so a list can only get a link that is real."""
+    known = set(read("event-links.txt").split())
+    new = set(re.findall(EVENT_LINK, json.dumps(call.get("tool_response")))) - known
+    with open(HOME / "event-links.txt", "a", encoding="utf-8") as file:  # add only: several of these run at once
+        file.write("".join(f"{link}\n" for link in new))
+
+
+def is_date(text):
+    return bool(re.fullmatch(f"({DATE})?", text))
+
+
+def is_link(text):
+    found = re.fullmatch(EVENT_LINK + r"(&ctz=[\w/+-]+)?", text)
+    return not text or bool(found) and found[1] in read("event-links.txt").split()
 
 
 def guard(call, chat=False):
     """Why a Google Sheets call or calendar change isn't allowed, or None. Claude Code asks this before each one, whatever Claude was told to do."""
     if call["tool_name"].startswith(CALENDAR):
-        return calendar_guard(call["tool_name"].removeprefix(CALENDAR), call["tool_input"])
+        return calendar_guard(call["tool_name"].removeprefix(CALENDAR), call["tool_input"], chat)
     tool, args = call["tool_name"].removeprefix(SHEETS), call["tool_input"]
     place, rows = args.get("range", ""), args.get("values")
     if args.get("spreadsheetId") != SHEET:
@@ -396,27 +421,39 @@ def guard(call, chat=False):
         if len(rows) != 1 or len(rows[0]) != 3 or rows[0][1] not in ("note", "follow", "skip"):
             return "Add one row at a time to Notes!A:C: date, then note, follow or skip, then the text or group ID."
         date, kind, text = rows[0]
-        if not re.fullmatch(r"\d{4}-\d\d-\d\d", date) or not text.strip():
+        if not re.fullmatch(DATE, date) or not text.strip():
             return "Give a date like 2026-12-27, and a text."
         if kind != "note" and text not in groups_in("whatsapp-groups.txt") | groups_in("whatsapp-follow.txt"):
             return "That isn't a group ID from whatsapp-groups.md."
         return remember(kind, text, date)
-    if tool == "append_values" and place == "Promises!A:G":
-        date = r"\d{4}-\d\d-\d\d"
-        good = all(len(r) == 7 and r[0].strip() and r[1].strip() and r[2] in ("me", "them") and re.fullmatch(f"({date})?", r[3])
-                   and r[4].strip() and re.fullmatch(date, r[5]) and not r[6] for r in rows)
-        return None if good else "Each promise needs 7 cells: who, what, me or them, due date or empty, source, today's date, empty. Dates like 2026-12-27."
+    if tool == "append_values" and place == "Promises!A:H":
+        good = all(len(r) == 8 and r[0].strip() and r[1].strip() and r[2] in ("me", "them") and is_date(r[3])
+                   and r[4].strip() and re.fullmatch(DATE, r[5]) and not r[6] and is_link(r[7]) for r in rows)
+        return None if good else ("Each promise needs 8 cells: who, what, me or them, due date or empty, source, today's date, empty, "
+                                  "calendar link or empty. Dates like 2026-12-27. Copy the event's htmlLink exactly.")
+    if tool == "update_values" and (cells := re.fullmatch(r"Tasks!E(\d+):F(\d+)|Promises!([DH])(\d+)", place)):
+        first, last, column, row = cells.groups()
+        if column:
+            good = int(row) > 1 and len(rows) == 1 and len(rows[0]) == 1 and (is_date if column == "D" else is_link)(rows[0][0])
+        else:
+            good = int(first) > 1 and len(rows) == int(last) - int(first) + 1 and all(len(r) == 2 and is_date(r[0]) and is_link(r[1]) for r in rows)
+        return None if good else "Give a due date like 2026-12-27, and an event's htmlLink copied exactly, or empty text. List the event first if you haven't."
     if tool == "update_values" and re.fullmatch(r"Promises!G([2-9]|[1-9]\d+)", place):
         # A brief can only say what it saw, so the user can tell a guess from their own yes.
         if len(rows) == 1 and len(rows[0]) == 1 and (rows[0][0] in ("yes", "") if chat else re.fullmatch(r"seems done: .+", rows[0][0])):
             return None
         return 'Done can only be "yes" or empty.' if chat else 'Done can only be "seems done: " and what shows it.'
     if tool == "append_values":
-        return None if place == "Tasks!A:D" and all(len(r) == 4 for r in rows) else "Append to Tasks!A:D, with 4 cells in each row."
+        good = place == "Tasks!A:F" and all(len(r) == 6 and is_date(r[4]) and is_link(r[5]) for r in rows)
+        return None if good else ("Append to Tasks!A:F, with 6 cells in each row: topic, task, empty, today's date, due date or empty, calendar link or empty. "
+                                  "Dates like 2026-12-27. Copy the event's htmlLink exactly.")
     if chat and tool == "update_values" and re.fullmatch(r"Tasks!C([2-9]|[1-9]\d+)", place):
         return None if rows in ([["yes"]], [[""]]) else 'Done can only be "yes" or empty.'
-    if tool == "update_values" and place == "Priorities!A1:D8":
-        return None if len(rows) == 8 and all(len(r) == 4 for r in rows) else "Priorities needs exactly 8 rows of 4 cells. Fill unused cells with empty text."
+    if tool == "update_values" and place == "Priorities!A1:E8":
+        if len(rows) != 8 or any(len(r) != 5 for r in rows):
+            return "Priorities needs exactly 8 rows of 5 cells. Fill unused cells with empty text."
+        wrong = [r[0] for r in rows[2:] if not is_link(r[4])]
+        return f"This calendar link isn't one you were given. Copy it exactly, or leave it empty: {', '.join(wrong)}" if wrong else None
     return "Only adding tasks and promises, marking them done and updating the priorities are allowed."
 
 
@@ -505,9 +542,9 @@ def chat_guard(call):
     if tool == "Read":
         inside = Path(call["tool_input"]["file_path"]).resolve().is_relative_to((HOME / "chats").resolve())
         return None if inside else "You can only read files in this folder."
-    if tool in ("ToolSearch", WHATSAPP + "find_chat", *(t for t in ALLOWED if not t.endswith("_event"))):
+    if tool in ("ToolSearch", "WebSearch", WHATSAPP + "find_chat", *(t for t in ALLOWED if not t.endswith("_event"))):
         return None
-    if tool.startswith((SHEETS, CALENDAR)) and tool in [*ALLOWED, *(SHEETS + t for t in SHEETS_USED)]:
+    if tool.startswith((SHEETS, CALENDAR)) and tool in [*ALLOWED, DELETE, *(SHEETS + t for t in SHEETS_USED)]:
         return guard(call, chat=True)
     return "That tool is off."
 
@@ -515,19 +552,22 @@ def chat_guard(call):
 def limits(*sheets_tools, writes=True, chat=False):
     """The options that decide what Claude can do in a session."""
     held_back = [] if writes else [t for t in ALLOWED if t.endswith(("create_draft", "send_message_draft", "create_event", "update_event"))]
-    allowed = [t for t in ALLOWED if t not in held_back] + [SHEETS + t for t in sheets_tools] + [WHATSAPP + "find_chat"] * chat
-    denied = [t for t in DENIED if not (chat and t in SENDS)] + held_back + [SHEETS + t for t in SHEETS_TOOLS if t not in sheets_tools]
+    web = ["WebSearch"] * writes  # not for the priorities, which have to be quick
+    allowed = web + [t for t in ALLOWED if t not in held_back] + [SHEETS + t for t in sheets_tools] + [WHATSAPP + "find_chat", DELETE] * chat
+    denied = [t for t in DENIED if not (chat and t in [*SENDS, DELETE])] + held_back + [SHEETS + t for t in SHEETS_TOOLS if t not in sheets_tools]
     # Only exit code 2 blocks a call, so turn any other failure of the check into that.
     check = f"python3 {HOME.as_posix()}/harmony.py guard{' chat' * chat} || exit 2"
     matcher = ".*" if chat else f"{SHEETS}.*|{CALENDAR}(create|update)_event"
-    hook = {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": check}]}]}}
+    links = {"matcher": CALENDAR + "(list_events|create_event|update_event)",
+             "hooks": [{"type": "command", "command": f"python3 {HOME.as_posix()}/harmony.py event-links"}]}
+    hook = {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": check}]}], "PostToolUse": [links]}}
     if chat:
         # Exit code 2 would block the message, so ignore a failure here.
         news = f"python3 {HOME.as_posix()}/harmony.py news {version(template('chat-instructions.md'))} || true"
         hook["hooks"]["UserPromptSubmit"] = [{"hooks": [{"type": "command", "command": news}]}]
         names = f"python3 {HOME.as_posix()}/harmony.py slack-names"
-        hook["hooks"]["PostToolUse"] = [{"matcher": SLACK + "list_user_channels", "hooks": [{"type": "command", "command": names}]}]
-    return ["--tools", "Read", "--allowedTools", ",".join(allowed), "--disallowedTools", ",".join(denied), "--settings", json.dumps(hook)]
+        hook["hooks"]["PostToolUse"].append({"matcher": SLACK + "list_user_channels", "hooks": [{"type": "command", "command": names}]})
+    return ["--tools", ",".join(["Read", *web]), "--allowedTools", ",".join(allowed), "--disallowedTools", ",".join(denied), "--settings", json.dumps(hook)]
 
 
 def ask_claude(prompt, options=None, model=MODEL, minutes=10):
@@ -731,6 +771,8 @@ def main(args):
     os.umask(0o077)
     if args == ["whatsapp"]:
         return whatsapp_tools(sys.stdin)
+    if args == ["event-links"]:
+        return event_links(json.load(sys.stdin))
     if args == ["slack-names"]:
         return slack_names(json.load(sys.stdin))
     if args[:1] == ["guard"]:

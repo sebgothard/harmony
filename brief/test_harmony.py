@@ -147,7 +147,7 @@ class HarmonyTest(unittest.TestCase):
         self.assertFalse(set(harmony.ALLOWED) & set(harmony.DENIED))
         _, called = self.go("digest", claude("<brief>x</brief><memory>m</memory>"))
         args = called.call_args.args[0]
-        self.assertEqual(args[args.index("--tools") + 1], "Read")
+        self.assertEqual(args[args.index("--tools") + 1], "Read,WebSearch")
         denied = args[args.index("--disallowedTools") + 1].split(",")
         for gmail in ("mcp__claude_ai_Gmail__", "mcp__claude_ai_Gmail_1a2b3c4d__"):
             for tool in ("send_message", "reply", "forward", "trash_message", "trash_thread"):
@@ -241,7 +241,7 @@ class HarmonyTest(unittest.TestCase):
         args = started.call_args.args[1]
         self.assertEqual(args[args.index("--permission-mode") + 1], "default")
         denied = args[args.index("--disallowedTools") + 1].split(",")
-        self.assertEqual(set(harmony.DENIED) - set(denied), set(harmony.SENDS) - {"mcp__whatsapp__send_message"})
+        self.assertEqual(set(harmony.DENIED) - set(denied), {*harmony.SENDS, harmony.DELETE} - {"mcp__whatsapp__send_message"})
         self.assertEqual(json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["whatsapp"]["args"][1:], ["whatsapp"])
         self.assertFalse(set(args[args.index("--allowedTools") + 1].split(",")) & set(harmony.SENDS))
         self.assertIn(harmony.SHEETS + "update_spreadsheet", denied)
@@ -342,12 +342,12 @@ class HarmonyTest(unittest.TestCase):
     def test_chat_never_asks_about_anything_else(self):
         chats = self.home / "chats"
         gmail = harmony.GMAILS[0]
-        for tool, args in (("Read", {"file_path": str(chats / "latest-brief.md")}), ("ToolSearch", {}), (gmail + "search_threads", {}),
+        for tool, args in (("Read", {"file_path": str(chats / "latest-brief.md")}), ("ToolSearch", {}), ("WebSearch", {"query": "x"}), (gmail + "search_threads", {}),
                            (harmony.SLACK + "send_message_draft", {}), (harmony.CALENDAR + "list_events", {})):
             self.assertEqual(self.decide(tool, args), "yes", tool)
         for tool, args in (("Read", {"file_path": str(self.home / "memory.md")}), ("Read", {"file_path": str(chats / "../memory.md")}), ("Bash", {}),
                            (gmail + "reply", {}), (gmail + "forward", {}), (harmony.SLACK + "schedule_message", {}), ("mcp__other__thing", {}),
-                           (harmony.SHEETS + "update_spreadsheet", {}), (harmony.CALENDAR + "delete_event", {}),
+                           (harmony.SHEETS + "update_spreadsheet", {}), (harmony.DELETE, {}),
                            (harmony.CALENDAR + "create_event", {"calendarId": "someone else"})):
             self.assertTrue(self.decide(tool, args).startswith("no: "), tool)
 
@@ -377,26 +377,51 @@ class HarmonyTest(unittest.TestCase):
         def blocked(tool, place="", values=None, sheet=harmony.SHEET, chat=True):
             return harmony.guard({"tool_name": harmony.SHEETS + tool, "tool_input": {"spreadsheetId": sheet, "range": place, "values": values}}, chat)
         self.assertTrue(blocked("update_values", "Tasks!C12", [["yes"]], chat=False))
-        promise = ["Al", "send the drawings", "them", "2027-01-05", "WhatsApp, Team, 3 Dec", "2026-12-27", ""]
+        promise = ["Al", "send the drawings", "them", "2027-01-05", "WhatsApp, Team, 3 Dec", "2026-12-27", "", ""]
         for chat, done, not_done in ((True, ("yes", ""), ("seems done: x", "no")), (False, ("seems done: sent 4 Jan",), ("yes", "", "seems done: "))):
-            self.assertIsNone(blocked("append_values", "Promises!A:G", [promise, promise[:3] + [""] + promise[4:]], chat=chat))
-            for cell, bad in ((0, " "), (1, ""), (2, "Al"), (3, "Friday"), (4, ""), (5, ""), (6, "yes"), (1, "=A1")):
-                self.assertTrue(blocked("append_values", "Promises!A:G", [promise[:cell] + [bad] + promise[cell + 1:]], chat=chat), bad)
+            self.assertIsNone(blocked("append_values", "Promises!A:H", [promise, promise[:3] + [""] + promise[4:]], chat=chat))
+            for cell, bad in ((0, " "), (1, ""), (2, "Al"), (3, "Friday"), (4, ""), (5, ""), (6, "yes"), (7, "https://example.com"), (1, "=A1")):
+                self.assertTrue(blocked("append_values", "Promises!A:H", [promise[:cell] + [bad] + promise[cell + 1:]], chat=chat), bad)
             for text in done:
                 self.assertIsNone(blocked("update_values", "Promises!G5", [[text]], chat=chat), text)
             for place, value in (*(("Promises!G5", [[text]]) for text in not_done), ("Promises!G1", [["yes"]]), ("Promises!B5", [["yes"]]),
                                  ("Promises!G5:G9", [["seems done: x"]]), ("Promises!G5", [["yes", "yes"]]), ("Promises!G5", [])):
                 self.assertTrue(blocked("update_values", place, value, chat=chat), (place, value))
-        full = [["a", "b", "c", "d"]] * 8
-        for call in (("get_values", "Tasks!A2:C"), ("append_values", "Tasks!A:D", [["Uni", "x", "", "2026-12-27"]]),
-                     ("update_values", "Tasks!C12", [["yes"]]), ("update_values", "Priorities!A1:D8", full)):
+        full = [["a", "b", "c", "d", ""]] * 8
+        for call in (("get_values", "Tasks!A2:C"), ("append_values", "Tasks!A:F", [["Uni", "x", "", "2026-12-27", "", ""]]),
+                     ("update_values", "Tasks!C12", [["yes"]]), ("update_values", "Priorities!A1:E8", full)):
             self.assertIsNone(blocked(*call), call)
             self.assertTrue(blocked(*call, sheet="another"), call)
         for call in (("update_values", "Tasks!C1", [["yes"]]), ("update_values", "Tasks!B2", [["yes"]]), ("update_values", "Tasks!C2", [["=A1"]]),
-                     ("update_values", "Tasks!C2:C9", [["yes"]]), ("update_values", "Priorities!A1:D8", full[1:]),
-                     ("update_values", "Priorities!A1:D8", [["=IMPORTDATA(1)", "", "", ""]] * 8), ("append_values", "Tasks!A:D", [["x"]]),
-                     ("append_values", "Priorities!A1:D8", full), ("update_values", "Priorities!A1:D8", "x"), ("update_formulas", "Tasks!C2", [["yes"]])):
+                     ("update_values", "Tasks!C2:C9", [["yes"]]), ("update_values", "Priorities!A1:E8", full[1:]),
+                     ("update_values", "Priorities!A1:E8", [["=IMPORTDATA(1)", "", "", "", ""]] * 8), ("append_values", "Tasks!A:F", [["x"]]),
+                     ("append_values", "Priorities!A1:E8", full), ("update_values", "Priorities!A1:E8", "x"), ("update_formulas", "Tasks!C2", [["yes"]])):
             self.assertTrue(blocked(*call), call)
+
+    def test_lists_only_take_links_of_real_events(self):
+        link = "https://www.google.com/calendar/event?eid="
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"tool_response": [{"text": json.dumps({"events": [{"htmlLink": link + "Ab_1-c&ctz=Africa/Maputo"}]})}]}))):
+            harmony.main(["event-links"])
+        harmony.event_links({"tool_response": {"htmlLink": link + "Ab_1-c"}})
+        self.assertEqual(harmony.read("event-links.txt"), "Ab_1-c\n")  # once
+        for chat in (True, False):
+            def blocked(place, row, tool="update_values"):
+                rows = row if isinstance(row[0], list) else [row]
+                return harmony.guard({"tool_name": harmony.SHEETS + tool, "tool_input": {"spreadsheetId": harmony.SHEET, "range": place, "values": rows}}, chat)
+            self.assertIsNone(blocked("Tasks!E5:F6", [["2027-01-05", link + "Ab_1-c"], ["", ""]]))
+            for good in (link + "Ab_1-c", link.replace("www", "calendar") + "Ab_1-c", link + "Ab_1-c&ctz=Africa/Maputo", ""):
+                self.assertIsNone(blocked("Tasks!E5:F5", ["2027-01-05", good]))
+                self.assertIsNone(blocked("Promises!H12", [good]))
+                self.assertIsNone(blocked("Tasks!A:F", ["Uni", "x", "", "2026-12-27", "2027-01-05", good], "append_values"))
+                self.assertIsNone(blocked("Priorities!A1:E8", [["a", "b", "c", "d", ""]] * 2 + [["a", "b", "c", "d", good]] * 6))
+            self.assertIsNone(blocked("Promises!D5", ["2027-01-05"]))
+            for bad in (link + "Ab_1-d", link, "https://example.com", link + "Ab_1-c&x=1", "javascript:1"):
+                self.assertTrue(blocked("Tasks!E5:F5", ["", bad]), bad)
+                self.assertTrue(blocked("Promises!H5", [bad]), bad)
+                self.assertTrue(blocked("Priorities!A1:E8", [["a", "b", "c", "d", ""]] * 7 + [["a", "b", "c", "d", bad]]), bad)
+            for place, row in (("Tasks!E5:F6", ["", ""]), ("Tasks!E1:F1", ["", ""]), ("Tasks!E5:F5", ["Friday", ""]), ("Tasks!E5:F5", [""]), ("Promises!D1", [""]),
+                               ("Promises!D5", ["soon"]), ("Promises!D5", [link + "Ab_1-c"]), ("Promises!E5", [""])):
+                self.assertTrue(blocked(place, row), (place, row))
 
     def test_guard_limits_calendar_changes(self):
         main = next(iter(harmony.CALENDARS.values()))
@@ -411,6 +436,14 @@ class HarmonyTest(unittest.TestCase):
                            ("update_event", {"calendarId": main, "eventId": "x", "notificationLevel": "NONE", "removedAttendeeEmails": ["a@b.c"]}),
                            ("delete_event", {"calendarId": main, "eventId": "x"})):
             self.assertTrue(blocked(tool, **args), (tool, args))
+        gone = {"calendarId": main, "eventId": "x", "notificationLevel": "NONE"}
+        self.assertTrue(blocked("delete_event", **gone))  # only the phone chat may
+        self.assertIsNone(harmony.chat_guard({"tool_name": harmony.DELETE, "tool_input": gone}))
+        for wrong in ({"calendarId": "team@example.com"}, {"notificationLevel": "ALL"}):
+            self.assertTrue(harmony.chat_guard({"tool_name": harmony.DELETE, "tool_input": gone | wrong}))
+        for chat, option in ((True, "--allowedTools"), (False, "--disallowedTools")):
+            options = harmony.limits(chat=chat)
+            self.assertIn(harmony.DELETE, options[options.index(option) + 1].split(","))
         _, called = self.go("digest", claude("<brief>x</brief><memory>m</memory>"))
         args = called.call_args.args[0]
         matcher = json.loads(args[args.index("--settings") + 1])["hooks"]["PreToolUse"][0]["matcher"]

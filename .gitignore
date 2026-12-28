@@ -22,3 +22,4 @@ briefs/
 __pycache__/
 discord*.txt
 messages.json
+event-links.txt
