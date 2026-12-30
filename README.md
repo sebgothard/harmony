@@ -9,6 +9,7 @@ A personal assistant that runs [Claude Code](https://claude.com/claude-code) on 
 - **Notifications:** a ping through [ntfy](https://ntfy.sh) when a brief is ready. It never contains anything from the brief. If the server goes quiet for 3 hours, you get an alarm. That works even when the server is down, because ntfy holds the message and Harmony keeps putting it off. If you stop Harmony on purpose, the alarm comes once.
 - **Promises:** what you owe people and what they owe you, picked out of your messages, with where each one came from.
 - **Looking things up:** finds the right place, address and opening times online, and puts a map link in the event.
+- **Changing the lists:** ask in the phone chat to edit or delete a task, a promise or something in Do Next. Briefs can't.
 - **Calendar links:** tasks and promises with a deadline get a calendar event, and link to it.
 - **Time planning:** suggests time for revision and deadlines around your calendar, and adds it once you agree.
 - **Priorities:** every 20 minutes from 7:00 to 22:00, the most important things to do next are written to a Google Sheet, next to a to-do list.

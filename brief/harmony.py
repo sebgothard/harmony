@@ -471,12 +471,24 @@ def guard(call, chat=False):
                                   "Dates like 2026-12-27. Copy the event's htmlLink exactly.")
     if chat and tool == "update_values" and re.fullmatch(r"Tasks!C([2-9]|[1-9]\d+)", place):
         return None if rows in ([["yes"]], [[""]]) else 'Done can only be "yes" or empty.'
+    if chat and tool == "update_values" and (line := re.fullmatch(r"(?:Tasks!A(\d+):F|Promises!A(\d+):H)(\d+)", place)):
+        # A deleted row keeps a marker: after an empty row, Google Sheets appends the next task in the wrong columns.
+        first, tasks, r = line[1] or line[2], bool(line[1]), rows[0] if len(rows) == 1 else []
+        if int(first) < 2 or first != line[3] or len(r) != (6 if tasks else 8):
+            return "Change one row at a time, never row 1, with every cell: 6 for Tasks!A5:F5, 8 for Promises!A5:H5."
+        if tasks:
+            good = (r[0] + r[1]).strip() and r[2] in ("yes", "") and is_date(r[3]) and is_date(r[4]) and is_link(r[5])
+        else:
+            good = (r[0].strip() and r[1].strip() and r[2] in ("me", "them") and is_date(r[3]) and is_date(r[5])
+                    and re.fullmatch("(yes|seems done: .+)?", r[6]) and is_link(r[7]))
+        return None if good else ("Never leave a row empty: use the marker for deleted ones. Keep the cells that don't change exactly as they are. "
+                                          "Dates like 2026-12-27, done is yes or empty, owed by is me or them. A calendar link must be an event's htmlLink copied exactly: list the event first if you haven't.")
     if tool == "update_values" and place == "Priorities!A1:E8":
         if len(rows) != 8 or any(len(r) != 5 for r in rows):
             return "Priorities needs exactly 8 rows of 5 cells. Fill unused cells with empty text."
         wrong = [r[0] for r in rows[2:] if not is_link(r[4])]
         return f"This calendar link isn't one you were given. Copy it exactly, or leave it empty: {', '.join(wrong)}" if wrong else None
-    return "Only adding tasks and promises, marking them done and updating the priorities are allowed."
+    return "That change to the sheet isn't allowed. Use the ranges in your instructions."
 
 
 def slack_names(call):

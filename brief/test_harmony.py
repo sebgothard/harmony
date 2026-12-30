@@ -402,6 +402,28 @@ class HarmonyTest(unittest.TestCase):
                      ("append_values", "Priorities!A1:E8", full), ("update_values", "Priorities!A1:E8", "x"), ("update_formulas", "Tasks!C2", [["yes"]])):
             self.assertTrue(blocked(*call), call)
 
+    def test_only_the_chat_changes_and_deletes_whole_rows(self):
+        harmony.write("event-links.txt", "Ab_1\n")
+        link = "https://www.google.com/calendar/event?eid=Ab_1"
+        def blocked(place, *rows, chat=True):
+            return harmony.guard({"tool_name": harmony.SHEETS + "update_values", "tool_input": {"spreadsheetId": harmony.SHEET, "range": place, "values": list(rows)}}, chat)
+        task = ["Uni", "Lab report", "", "2026-12-27", "2027-01-05", link]
+        promise = ["Al", "send the drawings", "me", "", "chat", "2026-12-27", "seems done: sent 4 Jan", ""]
+        for place, row, bad_cells in (("Tasks!A5:F5", task, ((2, "no"), (3, "x"), (4, "Friday"), (5, link + "x"), (1, "=A1"))),
+                                      ("Promises!A12:H12", promise, ((0, ""), (1, " "), (2, "Al"), (3, "soon"), (5, "x"), (6, "no"), (7, "https://example.com")))):
+            deleted = ["deleted", "deleted", "yes", "", "", ""] if len(row) == 6 else ["deleted", "deleted", "me", "", "deleted", "", "yes", ""]
+            for good in (row, deleted):
+                self.assertIsNone(blocked(place, good), good)
+                self.assertTrue(blocked(place, good, chat=False), good)
+            for cell, bad in bad_cells:
+                self.assertTrue(blocked(place, row[:cell] + [bad] + row[cell + 1:]), bad)
+            self.assertTrue(blocked(place, [""] * len(row)))
+            self.assertTrue(blocked(place, row[1:]))
+            self.assertTrue(blocked(place, row, row))
+            self.assertTrue(blocked(place))
+        for place in ("Tasks!A1:F1", "Tasks!A0:F0", "Tasks!A5:F6", "Tasks!A5:H5", "Tasks!A5:F", "Notes!A5:F5"):
+            self.assertTrue(blocked(place, task), place)
+
     def test_lists_only_take_links_of_real_events(self):
         link = "https://www.google.com/calendar/event?eid="
         with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"tool_response": [{"text": json.dumps({"events": [{"htmlLink": link + "Ab_1-c&ctz=Africa/Maputo"}]})}]}))):

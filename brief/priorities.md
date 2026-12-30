@@ -20,7 +20,7 @@ Pick the 1 to 5 most important things {name} can get on with now, most important
 - people waiting for a reply or for work. Check first that {name} ("Me") hasn't already answered.
 - promises {name} owes ("me") that are due soon or late
 - to-do tasks that are due soon or fit the time available
-What the section about {name} puts first comes first. Leave out newsletters, adverts, social chat, finished things and events that are over. Fewer than 5 is fine. Never invent something to fill the list.
+What {name} told you in the chat about Do Next decides: leave out what they removed, keep their wording, times and order, and keep what they added until it is done or its time is over. A newer note beats an older one. After that, what the section about {name} puts first comes first. Leave out newsletters, adverts, social chat, finished things and events that are over. Fewer than 5 is fine. Never invent something to fill the list.
 
 ## Save
 Call update_values once with range Priorities!A1:E8 and exactly 8 rows of 5 text cells. Fill unused cells with empty text.
